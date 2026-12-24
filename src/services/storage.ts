@@ -1141,7 +1141,6 @@ export async function syncWithServer(force = false): Promise<boolean> {
                 if (acc && acc.id) {
                   const localMatch = localMap.get(acc.id);
                   const mergedAcc: UserAccount = { ...acc };
-                  if (!mergedAcc.password && localMatch?.password) mergedAcc.password = localMatch.password;
                   const serverOrLocalArchived =
                     isArchivedAccount(mergedAcc) || (localMatch ? isArchivedAccount(localMatch) : false);
                   if (serverOrLocalArchived) {
@@ -3957,14 +3956,16 @@ export const pdksStorage = {
   getAllUserAccountsIncludingArchived(): UserAccount[] {
     const raw = localStorage.getItem(STORAGE_KEYS.ACCOUNTS);
     if (!raw) {
-      localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(DEFAULT_ACCOUNTS));
-      return DEFAULT_ACCOUNTS;
+      // Demo seed accounts are kept locally WITHOUT passwords (login is verified by the server)
+      const seed = DEFAULT_ACCOUNTS.map(({ password: _pw, ...rest }) => ({ ...rest, password: '' } as UserAccount));
+      localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(seed));
+      return seed;
     }
     try {
       const parsed: UserAccount[] = filterVisibleList(JSON.parse(raw));
       const hasAnyHrManager = parsed.some((a) => a.role === 'ik_yoneticisi' || a.formerRole === 'ik_yoneticisi');
       if (!hasAnyHrManager) {
-        parsed.unshift(DEFAULT_ACCOUNTS[0]);
+        parsed.unshift({ ...DEFAULT_ACCOUNTS[0], password: '' });
         localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(parsed));
       }
       return parsed;
@@ -4058,6 +4059,7 @@ export const pdksStorage = {
     acc.username = cleanUsername;
     if (newPassword && newPassword.trim()) {
       acc.password = newPassword.trim();
+      acc.passwordChangedAt = new Date().toISOString();
     }
     if (newRole) {
       acc.role = newRole;
@@ -4310,6 +4312,7 @@ export const pdksStorage = {
       return { success: false, message: 'Hesap bulunamadı.' };
     }
     acc.password = newPassword.trim();
+    acc.passwordChangedAt = new Date().toISOString();
     const combined = mergeAccountsPreservingArchived(allCurrent, accounts);
     localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(combined));
     pushToServer('accounts', combined);
@@ -4391,31 +4394,34 @@ export const pdksStorage = {
         if (res.ok && json?.success && !json?.isSuperAdmin && json?.token) {
           setSuperAdminToken(null);
           setUserSessionToken(json.token);
-          // Authenticated snapshot (passwords are no longer shipped to clients): refresh, then keep a
-          // local copy of this user's own verified password for the local session bootstrap below.
+          // Authenticated snapshot (passwords are never shipped to clients). The server verified the
+          // password, so the local session is opened for that account without any local password copy.
           await syncWithServer(true);
           try {
             const accs = safeParseJson<UserAccount[]>(localStorage.getItem(STORAGE_KEYS.ACCOUNTS), []);
-            const idx = accs.findIndex((a) => a && a.id === json.user?.id);
-            if (idx >= 0) {
-              accs[idx] = { ...accs[idx], password: cleanPass };
-            } else if (json.user?.id) {
-              accs.push({ ...(json.user as UserAccount), password: cleanPass, isActive: true });
+            if (json.user?.id && !accs.some((a) => a && a.id === json.user.id)) {
+              const { password: _pw, ...safeUser } = json.user as UserAccount;
+              accs.push({ ...(safeUser as UserAccount), isActive: true });
+              safeSetLocalStorage(STORAGE_KEYS.ACCOUNTS, JSON.stringify(accs));
             }
-            safeSetLocalStorage(STORAGE_KEYS.ACCOUNTS, JSON.stringify(accs));
           } catch {
             // ignore
           }
+          return this.loginWithCredentials(rawUser, cleanPass, json.user?.id);
+        }
+        if (res.status === 401 || res.status === 429 || (json && json.success === false)) {
+          recordFailedLogin(rawUser);
+          return { success: false, message: json?.message || 'Hatalı kullanıcı adı veya şifre.' };
         }
       } catch {
-        // Fallback to local account verification below when offline
+        // Server unreachable: local verification below (works only for passwords created on this device before sync)
       }
     }
 
     return this.loginWithCredentials(rawUser, cleanPass);
   },
 
-  loginWithCredentials(username: string, password: string): LoginResult {
+  loginWithCredentials(username: string, password: string, serverVerifiedAccountId?: string): LoginResult {
     const rawUser = (username || '').trim();
     const cleanUser = rawUser.toLowerCase().replace(/^@+/, '');
     const normalizedUser = normalizeUsername(rawUser);
@@ -4455,7 +4461,9 @@ export const pdksStorage = {
       );
 
       // Check password matching (trimmed)
-      const passwordMatches = (a.password || '').trim() === cleanPass;
+      const passwordMatches = serverVerifiedAccountId
+        ? a.id === serverVerifiedAccountId
+        : Boolean(a.password) && (a.password || '').trim() === cleanPass;
 
       return usernameMatches && passwordMatches;
     });
@@ -7779,7 +7787,7 @@ export const pdksStorage = {
     localStorage.setItem(STORAGE_KEYS.OVERTIME, JSON.stringify(DEFAULT_OVERTIME));
     localStorage.setItem(STORAGE_KEYS.NOTIFICATIONS, JSON.stringify(DEFAULT_NOTIFICATIONS));
     localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(DEFAULT_SETTINGS));
-    localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(DEFAULT_ACCOUNTS));
+    localStorage.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(DEFAULT_ACCOUNTS.map((a) => ({ ...a, password: '' }))));
     localStorage.setItem(STORAGE_KEYS.SUPERVISOR_ASSIGNMENTS, JSON.stringify(DEFAULT_SUPERVISOR_ASSIGNMENTS));
     localStorage.setItem(STORAGE_KEYS.COMPANY_WALL_QR, JSON.stringify(DEFAULT_COMPANY_WALL_QR));
     localStorage.setItem(STORAGE_KEYS.DEVICE_APPROVALS, JSON.stringify([]));

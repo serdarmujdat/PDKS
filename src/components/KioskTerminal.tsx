@@ -675,11 +675,8 @@ export const KioskTerminal: React.FC<KioskTerminalProps> = ({
     e.preventDefault();
     const correctPin = pdksStorage.getKioskLockPassword();
     const entered = lockdownPasswordInput.trim();
-    const hrAccounts = pdksStorage
-      .getUserAccounts()
-      .filter((a) => a.isActive && a.role === 'ik_yoneticisi');
-    const isHrMasterPass = hrAccounts.some((a) => a.password === entered);
-    if (entered === (correctPin || '').trim() || isHrMasterPass) {
+    // HR account passwords are hashed on the server and never reach the kiosk; only the kiosk PIN unlocks.
+    if (entered && entered === (correctPin || '').trim()) {
       setIsLockdownModalOpen(false);
       setLockdownPasswordInput('');
       setLockdownError(null);

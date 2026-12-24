@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
@@ -617,6 +617,23 @@ function getPublicDatabaseSnapshot(db: PDKSDatabase): PDKSDatabase {
 
 app.use(express.json({ limit: '25mb' }));
 
+// Never send account passwords (or their hashes) to any client: strip `password` from every
+// account-shaped object ({ username, password }) in every JSON response.
+const stripAccountPasswordsReplacer = function (_key: string, value: any) {
+  if (value && typeof value === 'object' && !Array.isArray(value) && 'username' in value && 'password' in value) {
+    const { password: _pw, ...rest } = value;
+    return rest;
+  }
+  return value;
+};
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.json = function (body?: any) {
+    if (!res.get('Content-Type')) res.type('application/json');
+    return res.send(JSON.stringify(body, stripAccountPasswordsReplacer));
+  } as any;
+  next();
+});
+
 // ---------------------------------------------------------------------------
 // Central API authorization guard.
 // Every /api route requires a valid session unless explicitly public; sensitive
@@ -654,6 +671,9 @@ const API_POLICIES: Array<{ method: string; pattern: RegExp; policy: ApiPolicy }
   { method: 'POST', pattern: /^\/api\/(permissions\/update|super-admin\/permissions)$/, policy: hasPerm('canManagePermissions') },
   { method: 'POST', pattern: /^\/api\/supervisor-assignments$/, policy: hasPerm('canManagePermissions') },
   { method: 'GET', pattern: /^\/api\/accounts$/, policy: hasPerm('canManagePermissions') },
+  // Creating/overwriting accounts (password, role) and employee master data is an admin operation
+  { method: 'POST', pattern: /^\/api\/accounts$/, policy: hasPerm('canManagePermissions') },
+  { method: 'POST', pattern: /^\/api\/employees$/, policy: (a) => hasPerm('canCreate')(a) || hasPerm('canEdit')(a) },
   { method: 'POST', pattern: /^\/api\/records$/, policy: hasPerm('canCreate') },
   {
     method: 'DELETE',
@@ -1186,10 +1206,54 @@ function loadDatabase(): PDKSDatabase {
   return initial;
 }
 
+// ---------- Password hashing (scrypt) ----------
+const PASSWORD_HASH_PREFIX = 'scrypt$';
+function isPasswordHashServer(v: unknown): boolean {
+  return typeof v === 'string' && v.startsWith(PASSWORD_HASH_PREFIX) && v.split('$').length === 3;
+}
+function hashPasswordServer(plain: string): string {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(plain, salt, 32);
+  return `${PASSWORD_HASH_PREFIX}${salt.toString('base64')}$${hash.toString('base64')}`;
+}
+function verifyPasswordServer(stored: unknown, plain: string): boolean {
+  if (typeof stored !== 'string' || !stored) return false;
+  if (!isPasswordHashServer(stored)) {
+    // Legacy plaintext (only until the next save migrates it)
+    const a = Buffer.from(stored.trim());
+    const b = Buffer.from(plain);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  const [, saltB64, hashB64] = stored.split('$');
+  const expected = Buffer.from(hashB64, 'base64');
+  const actual = crypto.scryptSync(plain, Buffer.from(saltB64, 'base64'), expected.length);
+  return crypto.timingSafeEqual(expected, actual);
+}
+/** Hashes every plaintext account password in place. Returns how many were converted. */
+function hashPlaintextPasswordsServer(db: PDKSDatabase): number {
+  let n = 0;
+  for (const acc of db.accounts || []) {
+    if (acc && typeof acc.password === 'string' && acc.password.trim() && !isPasswordHashServer(acc.password)) {
+      acc.password = hashPasswordServer(acc.password.trim());
+      n++;
+    }
+  }
+  return n;
+}
+
 let dbState: PDKSDatabase = loadDatabase();
 dbState.companyWallQR = normalizeWallQRConfigServer(dbState.companyWallQR);
+{
+  const migrated = hashPlaintextPasswordsServer(dbState);
+  if (migrated > 0) {
+    saveDatabase(dbState);
+    console.log(`[security] ${migrated} hesap şifresi düz metinden scrypt hash'ine dönüştürüldü.`);
+  }
+}
 
 function saveDatabase(data: PDKSDatabase) {
+  // Any password that reached the state in plaintext (new account, password change, sync, restore) is hashed before it is written.
+  hashPlaintextPasswordsServer(data);
   const tempFile = `${DB_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     if (!fs.existsSync(DATA_DIR)) {
@@ -1545,7 +1609,27 @@ function mergeAccountsFromSyncServer(incoming: unknown, actor: ApiActor): UserAc
     const existing = dbState.accounts.find((cur) => cur.id === a.id);
     const copy: UserAccount = { ...a };
     // Missing/blank password in payload (passwords are stripped from snapshots) => keep server copy
-    if (existing && (!copy.password || !String(copy.password).trim())) copy.password = existing.password;
+    if (existing) {
+      // A password in a sync payload replaces the stored one ONLY when it is an explicit, newer change
+      // (passwordChangedAt later than the stored one). A stale/demo plaintext copy left in some device's
+      // localStorage can therefore never overwrite the real password.
+      const incomingAt = Date.parse(String((copy as any).passwordChangedAt || ''));
+      const existingAt = Date.parse(String((existing as any).passwordChangedAt || ''));
+      const isExplicitNewerChange =
+        typeof copy.password === 'string' &&
+        copy.password.trim() !== '' &&
+        !isPasswordHashServer(copy.password) &&
+        Number.isFinite(incomingAt) &&
+        incomingAt <= Date.now() + 5 * 60 * 1000 &&
+        (!Number.isFinite(existingAt) || incomingAt > existingAt);
+      if (!isExplicitNewerChange) {
+        copy.password = existing.password;
+        (copy as any).passwordChangedAt = (existing as any).passwordChangedAt;
+      }
+    } else if (isPasswordHashServer(copy.password)) {
+      // New accounts must arrive with a plaintext password (hashed on save); never accept a client-made hash
+      copy.password = '';
+    }
     return copy;
   });
   if (canManage) return mergePreservingServerArchivedAccounts(sanitized);
@@ -4078,7 +4162,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     (u) =>
       (u.username.toLowerCase().replace(/^@+/, '') === cleanUser ||
        (u.employeeId && u.employeeId.toLowerCase() === cleanUser)) &&
-      String(u.password || '').trim() === cleanPass
+      verifyPasswordServer(u.password, cleanPass)
   );
 
   if (!user) {
