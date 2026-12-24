@@ -33,17 +33,21 @@ export const DEFAULT_COMPANY_NAME = 'Kurum / Şirket Adı';
 
 export const DEFAULT_COMPANY_LOGO = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 60" fill="none"><rect width="240" height="60" rx="12" fill="%234F46E5"/><g transform="translate(14, 12)"><rect width="36" height="36" rx="8" fill="%233730A3"/><path d="M8 8h8v8H8zM20 8h8v8h-8zM8 20h8v8H8zM22 22h4v4h-4z" fill="%23FFFFFF"/><circle cx="26" cy="10" r="1.5" fill="%23A5B4FC"/></g><text x="62" y="33" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="18" font-weight="800" fill="%23FFFFFF" letter-spacing="1">KURUMSAL</text><text x="62" y="46" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="9.5" font-weight="600" fill="%23C7D2FE" letter-spacing="2.5">PDKS SİSTEMİ</text></svg>`;
 
-export const DEFAULT_KIOSK_LOCK_PASSWORD = getEnvVar(
-  'VITE_KIOSK_LOCK_PASSWORD',
-  'KIOSK_LOCK_PASSWORD',
-  '1234'
-);
+// Secrets are SERVER-ONLY: they are read from process.env on the server and never from VITE_* variables,
+// because Vite inlines every VITE_* value into the public browser bundle. In the browser these are ''.
+const isServerRuntime = typeof window === 'undefined';
+const getServerSecret = (nodeKey: string, fallback: string): string => {
+  if (!isServerRuntime) return '';
+  const nodeVal = typeof process !== 'undefined' && process.env?.[nodeKey];
+  return typeof nodeVal === 'string' && nodeVal.trim() ? nodeVal.trim() : fallback;
+};
 
-export const DEFAULT_ADMIN_PASSWORD = getEnvVar(
-  'VITE_ADMIN_DEFAULT_PASSWORD',
-  'ADMIN_DEFAULT_PASSWORD',
-  '123456'
-);
+export const DEFAULT_KIOSK_LOCK_PASSWORD = getServerSecret('KIOSK_LOCK_PASSWORD', '1234');
+
+export const DEFAULT_ADMIN_PASSWORD = getServerSecret('ADMIN_DEFAULT_PASSWORD', '123456');
+
+// Initial password of the demo staff accounts (server-only; each must be changed at first login).
+export const DEMO_STAFF_PASSWORD = getServerSecret('DEMO_STAFF_PASSWORD', '123456');
 
 export function getTodayString(): string {
   const d = new Date();
@@ -123,7 +127,7 @@ export const DEFAULT_ACCOUNTS: UserAccount[] = [
   {
     id: 'ACC-1002',
     username: 'personel1',
-    password: '123456',
+    password: DEMO_STAFF_PASSWORD,
     employeeId: 'EMP-1001',
     name: 'Örnek Personel 1',
     role: 'personel',
@@ -141,7 +145,7 @@ export const DEFAULT_ACCOUNTS: UserAccount[] = [
   {
     id: 'ACC-1003',
     username: 'birim.amiri',
-    password: '123456',
+    password: DEMO_STAFF_PASSWORD,
     employeeId: 'EMP-1005',
     name: 'Örnek Birim Amiri',
     role: 'birim_amiri',
@@ -161,7 +165,7 @@ export const DEFAULT_ACCOUNTS: UserAccount[] = [
   {
     id: 'ACC-1004',
     username: 'guvenlik',
-    password: '123456',
+    password: DEMO_STAFF_PASSWORD,
     employeeId: 'EMP-1007',
     name: 'Örnek Güvenlik Personeli',
     role: 'guvenlik',
@@ -180,7 +184,7 @@ export const DEFAULT_ACCOUNTS: UserAccount[] = [
   {
     id: 'ACC-1005',
     username: 'personel3',
-    password: '123456',
+    password: DEMO_STAFF_PASSWORD,
     employeeId: 'EMP-1003',
     name: 'Örnek Personel 3',
     role: 'personel',
@@ -198,7 +202,7 @@ export const DEFAULT_ACCOUNTS: UserAccount[] = [
   {
     id: 'ACC-1009',
     username: 'personel9',
-    password: '123456',
+    password: DEMO_STAFF_PASSWORD,
     employeeId: 'EMP-1009',
     name: 'Örnek Personel 9',
     role: 'personel',

@@ -46,8 +46,31 @@ const PORT = Number(process.env.PORT) || 3000;
 const SUPER_ADMIN_USER_SHA256 = '80802ed665136a1d27474361f85b32aa8ddc505bfac518d347d17f07a685e54b';
 const SUPER_ADMIN_PASS_SALT = 'pdks_sa_v1_9f4c2a8b';
 const SUPER_ADMIN_PASS_SCRYPT = 'a5dbd6bb91a917311377f265093120ccddb9521df519ced4ee4603f5ed84265b';
-const SUPER_ADMIN_SESSION_SECRET =
-  process.env.SUPER_ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// Session signing secret: env var, else a random secret persisted (mode 0600) in the data directory, so that
+// sessions survive a restart instead of every user being logged out each time the server starts.
+function loadOrCreateSessionSecret(): string {
+  const fromEnv = (process.env.SUPER_ADMIN_SESSION_SECRET || '').trim();
+  if (fromEnv) return fromEnv;
+  const dir = process.env.PDKS_DATA_DIR
+    ? path.resolve(process.env.PDKS_DATA_DIR)
+    : path.join(path.dirname(fileURLToPath(import.meta.url)), 'data');
+  const file = path.join(dir, '.session-secret');
+  try {
+    const existing = fs.readFileSync(file, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch {
+    /* not created yet */
+  }
+  const secret = crypto.randomBytes(32).toString('hex');
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, secret, { mode: 0o600 });
+  } catch (err) {
+    console.warn('[PDKS] Oturum anahtarı diske yazılamadı; sunucu yeniden başlayınca oturumlar düşer.', err);
+  }
+  return secret;
+}
+const SUPER_ADMIN_SESSION_SECRET = loadOrCreateSessionSecret();
 
 const FULL_SUPER_ADMIN_PERMISSIONS: UserCustomPermissions = {
   allowedPages: ['dashboard', 'employees', 'records', 'shifts', 'performance', 'reports', 'kiosk', 'portal'],
@@ -616,7 +639,27 @@ function getPublicDatabaseSnapshot(db: PDKSDatabase): PDKSDatabase {
   };
 }
 
-app.use(express.json({ limit: '25mb' }));
+// Large bodies only where full database snapshots travel; everything else (photos, selfies, forms) is small.
+const LARGE_BODY_PATHS = new Set(['/api/db/sync', '/api/db/restore-snapshot']);
+const jsonLarge = express.json({ limit: '25mb' });
+const jsonSmall = express.json({ limit: '6mb' });
+app.use((req: Request, res: Response, next: NextFunction) =>
+  (LARGE_BODY_PATHS.has(req.path) ? jsonLarge : jsonSmall)(req, res, next)
+);
+
+// Security headers (no inline-script CSP so the Vite dev server keeps working).
+app.use((_req: Request, res: Response, next: NextFunction) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'self'; object-src 'none'; base-uri 'self'");
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
+  next();
+});
+app.disable('x-powered-by');
 
 // Never send account passwords (or their hashes) to any client: strip `password` from every
 // account-shaped object ({ username, password }) in every JSON response.
@@ -627,10 +670,51 @@ const stripAccountPasswordsReplacer = function (_key: string, value: any) {
   }
   return value;
 };
-app.use((_req: Request, res: Response, next: NextFunction) => {
+// Personal data of OTHER people (TC no, personal QR token, phone, e-mail, device bindings) only goes to
+// HR-level viewers; everyone else gets it for themselves only. Applied to every JSON response.
+const EMPLOYEE_PRIVATE_FIELDS = [
+  'tcNo', 'qrToken', 'phone', 'email', 'pendingAvatar',
+  'registeredDeviceId', 'registeredMacAddress', 'registeredDeviceFingerprint', 'registeredDeviceName', 'registeredDeviceAt',
+  'lastLoginDeviceId', 'lastLoginMacAddress', 'lastLoginDeviceName', 'lastLoginAt',
+];
+const ACCOUNT_PRIVATE_FIELDS = [
+  'registeredDeviceId', 'registeredMacAddress', 'registeredDeviceFingerprint', 'registeredDeviceName',
+  'lastLoginDeviceId', 'lastLoginMacAddress', 'lastLoginDeviceName', 'passwordResetBy',
+];
+function canSeeOthersPersonalDataServer(actor: ReturnType<typeof resolveActorServer>): boolean {
+  if (!actor.isAuthenticated) return false;
+  return Boolean(
+    actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canEdit || actor.perms.canCreate || actor.perms.canManagePermissions
+  );
+}
+app.use((req: Request, res: Response, next: NextFunction) => {
   res.json = function (body?: any) {
     if (!res.get('Content-Type')) res.type('application/json');
-    return res.send(JSON.stringify(body, stripAccountPasswordsReplacer));
+    let actor: ReturnType<typeof resolveActorServer> | null = null;
+    try {
+      actor = resolveActorServer(req);
+    } catch {
+      actor = null;
+    }
+    const fullView = actor ? canSeeOthersPersonalDataServer(actor) : false;
+    const ownEmpId = actor?.account?.employeeId;
+    const ownAccId = actor?.account?.id;
+    const replacer = function (key: string, value: any) {
+      const v = stripAccountPasswordsReplacer(key, value);
+      if (fullView || !v || typeof v !== 'object' || Array.isArray(v)) return v;
+      if ('fullName' in v && ('qrToken' in v || 'tcNo' in v) && v.id !== ownEmpId) {
+        const copy: any = { ...v };
+        for (const f of EMPLOYEE_PRIVATE_FIELDS) delete copy[f];
+        return copy;
+      }
+      if ('username' in v && 'role' in v && v.id !== ownAccId) {
+        const copy: any = { ...v };
+        for (const f of ACCOUNT_PRIVATE_FIELDS) delete copy[f];
+        return copy;
+      }
+      return v;
+    };
+    return res.send(JSON.stringify(body, replacer));
   } as any;
   next();
 });
@@ -669,6 +753,7 @@ const API_POLICIES: Array<{ method: string; pattern: RegExp; policy: ApiPolicy }
   { method: 'POST', pattern: /^\/api\/company\/logo$/, policy: hasPerm('canManageSettings') },
   { method: 'POST', pattern: /^\/api\/kiosk\/lock-password$/, policy: hasPerm('canManageDevices') },
   { method: 'GET', pattern: /^\/api\/kiosk\/lock-password$/, policy: (a) => isKioskOperatorServer(a) },
+  { method: 'POST', pattern: /^\/api\/kiosk\/verify-pin$/, policy: (a) => isKioskOperatorServer(a) },
   { method: 'POST', pattern: /^\/api\/(permissions\/update|super-admin\/permissions)$/, policy: hasPerm('canManagePermissions') },
   { method: 'POST', pattern: /^\/api\/supervisor-assignments$/, policy: hasPerm('canManagePermissions') },
   { method: 'GET', pattern: /^\/api\/accounts$/, policy: hasPerm('canManagePermissions') },
@@ -1352,6 +1437,34 @@ app.get('/api/events', (_req: Request, res: Response) => {
 });
 
 // 2. Full or Incremental Database Synchronization
+/**
+ * For a unit manager (birim_amiri) without HR-level rights: the employee ids of their team
+ * (assignedEmployeeIds, employees whose manager_id is this account, and themself). null = no restriction.
+ */
+function getSupervisorTeamIdsServer(actor: ReturnType<typeof resolveActorServer>): Set<string> | null {
+  if (!actor.isAuthenticated || actor.isSuperAdmin || canSeeOthersPersonalDataServer(actor)) return null;
+  const acc = actor.account;
+  if (!acc || acc.role !== 'birim_amiri') return null;
+  const ids = new Set<string>();
+  if (acc.employeeId) ids.add(acc.employeeId);
+  for (const id of acc.assignedEmployeeIds || []) ids.add(id);
+  for (const e of dbState.employees || []) if (e.manager_id && e.manager_id === acc.id) ids.add(e.id);
+  for (const sa of (dbState as any).supervisorAssignments || []) {
+    if (sa && (sa.supervisorId === acc.id || (acc.employeeId && sa.supervisorId === acc.employeeId)) && Array.isArray(sa.assignedEmployeeIds)) {
+      for (const id of sa.assignedEmployeeIds) ids.add(id);
+    }
+  }
+  return ids;
+}
+/** Can this actor approve/reject a request (leave, overtime) of this employee? */
+function canDecideForEmployeeServer(actor: ReturnType<typeof resolveActorServer>, employeeId: string): boolean {
+  if (!actor.isAuthenticated) return false;
+  if (actor.isSuperAdmin || actor.perms.isFullAdmin) return true;
+  if (!actor.perms.canApprove) return false;
+  const team = getSupervisorTeamIdsServer(actor);
+  return team ? team.has(employeeId) : true;
+}
+
 function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>): Partial<PDKSDatabase> {
   const full = getPublicDatabaseSnapshot(dbState);
   if (!actor.isAuthenticated) {
@@ -1379,8 +1492,16 @@ function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>)
   delete (snap as any).locationAuditLog;
   delete (snap as any).kvkkAcks;
   delete (snap as any).retentionSettings;
-  if (!actor.isSuperAdmin && !actor.perms.isFullAdmin && !actor.perms.canManageDevices) {
-    snap.kioskLockPassword = '';
+  // The kiosk PIN is verified on the server (POST /api/kiosk/verify-pin) and never sent to any client.
+  snap.kioskLockPassword = '';
+  const teamIds = getSupervisorTeamIdsServer(actor);
+  if (!isPlainEmployee && teamIds) {
+    // Unit managers (birim amiri) only receive their own team's attendance / leave / overtime data.
+    snap.records = snap.records.filter((r) => teamIds.has(r.employeeId));
+    snap.leaves = (snap.leaves || []).filter((l: any) => teamIds.has(l.employeeId));
+    snap.overtime = (snap.overtime || []).filter((o: any) => teamIds.has(o.employeeId));
+    snap.deviceApprovals = (snap.deviceApprovals || []).filter((d) => teamIds.has(d.employeeId));
+    snap.notifications = (snap.notifications || []).filter((n) => !n.employeeId || teamIds.has(n.employeeId));
   }
   if (isPlainEmployee) {
     // IDOR: a plain employee only receives their own attendance / leave / overtime / device data.
@@ -1804,8 +1925,9 @@ app.post('/api/db/sync', (req: Request, res: Response) => {
             for (const n of filterVisibleItems(value as PDKSNotification[])) {
               if (!n || !n.id) continue;
               const cur = byId.get(n.id);
-              if (cur) cur.read = Boolean(n.read) || cur.read;
-              else if (!n.employeeId || n.employeeId === ownEmpId) dbState.notifications.unshift(n);
+              if (cur) {
+                if (cur.employeeId && cur.employeeId === ownEmpId) cur.read = Boolean(n.read) || cur.read;
+              } else if (n.employeeId && n.employeeId === ownEmpId) dbState.notifications.unshift(n);
             }
           }
           break;
@@ -3363,50 +3485,12 @@ app.get('/api/shifts', (_req: Request, res: Response) => {
   res.json({ success: true, shifts: dbState.shifts });
 });
 
-app.post('/api/shifts', (req: Request, res: Response) => {
-  const body = req.body || {};
-  // Support direct employee shift assignment payloads sent to POST /api/shifts with strict manager_id 403 validation
-  if (typeof body.employeeId === 'string' && typeof body.date === 'string' && typeof body.shiftId === 'string') {
-    return handleUpsertEmployeeShift(req, res);
-  }
-
-  const actor = resolveActorServer(req);
-  if (!actor.isAuthenticated) {
-    return res.status(401).json({ success: false, message: 'Vardiya tanımı güncelleme için oturum doğrulaması gereklidir.' });
-  }
-  if (!canToggleShiftPermissionServer(actor)) {
-    return res.status(403).json({
-      success: false,
-      message: 'Bu personel üzerinde vardiya düzenleme yetkiniz bulunmamaktadır',
-    });
-  }
-
-  const shift: Shift = body;
-  if (!shift || !shift.name) {
-    return res.status(400).json({ success: false, message: 'Vardiya adı zorunludur.' });
-  }
-  const id = shift.id || `SHIFT-${Date.now().toString().slice(-4)}`;
-  const updatedShift: Shift = { ...shift, id };
-  const idx = dbState.shifts.findIndex((s) => s.id === id);
-  if (idx >= 0) {
-    dbState.shifts[idx] = updatedShift;
-  } else {
-    dbState.shifts.push(updatedShift);
-  }
-  broadcastUpdate(`Shift saved ${updatedShift.name}`, 'shifts');
-  return res.json({ success: true, shift: updatedShift, shifts: dbState.shifts, version: dbState.version });
-});
+// (POST /api/shifts is handled by the single, permission-checked handler above.)
 
 app.put('/api/shifts', (req: Request, res: Response) => {
   return handleUpsertEmployeeShift(req, res);
 });
 
-app.delete('/api/shifts/:id', (req: Request, res: Response) => {
-  const { id } = req.params;
-  dbState.shifts = dbState.shifts.filter((s) => s.id !== id);
-  broadcastUpdate(`Shift deleted ${id}`, 'shifts');
-  return res.json({ success: true, message: 'Vardiya silindi.', id, shifts: dbState.shifts });
-});
 
 // 7. Leaves
 app.get('/api/leaves', (req: Request, res: Response) => {
@@ -3493,6 +3577,9 @@ app.post('/api/leaves/:id/approve', (req: Request, res: Response) => {
   const { id } = req.params;
   const leave = dbState.leaves.find((l) => l.id === id);
   if (!leave) return res.status(404).json({ success: false, message: 'İzin bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), leave.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu izin talebini onaylama yetkiniz yok.' });
+  }
   if (leave.status === 'cancelled') {
     return res.status(400).json({ success: false, message: 'İptal edilmiş izin talebi onaylanamaz.' });
   }
@@ -3532,6 +3619,9 @@ app.post('/api/leaves/:id/reject', (req: Request, res: Response) => {
   const { id } = req.params;
   const leave = dbState.leaves.find((l) => l.id === id);
   if (!leave) return res.status(404).json({ success: false, message: 'İzin bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), leave.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu izin talebini reddetme yetkiniz yok.' });
+  }
   if (leave.status === 'cancelled') {
     return res.status(400).json({ success: false, message: 'İptal edilmiş izin talebi reddedilemez.' });
   }
@@ -3741,6 +3831,9 @@ app.post('/api/overtime/:id/approve', (req: Request, res: Response) => {
   const { id } = req.params;
   const ot = dbState.overtime.find((o) => o.id === id);
   if (!ot) return res.status(404).json({ success: false, message: 'Mesai kaydı bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), ot.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu mesai talebi için yetkiniz yok.' });
+  }
 
   ot.status = 'approved';
   ot.approvedAt = new Date().toISOString();
@@ -3754,6 +3847,9 @@ app.post('/api/overtime/:id/reject', (req: Request, res: Response) => {
   const { id } = req.params;
   const ot = dbState.overtime.find((o) => o.id === id);
   if (!ot) return res.status(404).json({ success: false, message: 'Mesai kaydı bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), ot.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu mesai talebi için yetkiniz yok.' });
+  }
 
   ot.status = 'rejected';
   broadcastUpdate(`Overtime rejected for ${ot.employeeName}`, 'overtime');
@@ -3773,6 +3869,16 @@ app.get('/api/notifications', (req: Request, res: Response) => {
 app.post('/api/notifications', (req: Request, res: Response) => {
   const notif: PDKSNotification = req.body;
   if (!notif) return res.status(400).json({ success: false });
+  const notifActor = resolveActorServer(req);
+  const canBroadcast =
+    notifActor.isSuperAdmin ||
+    Boolean(notifActor.perms.isFullAdmin || notifActor.perms.canManageSettings || notifActor.perms.canEdit);
+  if (!canBroadcast) {
+    // Staff may only create notifications about themselves (never global / for someone else)
+    if (!notif.employeeId || notif.employeeId !== notifActor.account?.employeeId) {
+      return res.status(403).json({ success: false, message: 'Yalnızca kendinizle ilgili bildirim oluşturabilirsiniz.' });
+    }
+  }
   if (isHiddenSuperAdminItem(notif)) {
     return res.json({ success: true, notifications: filterVisibleItems(dbState.notifications) });
   }
@@ -3782,8 +3888,13 @@ app.post('/api/notifications', (req: Request, res: Response) => {
   return res.json({ success: true, notification: notif, notifications: filterVisibleItems(dbState.notifications) });
 });
 
-app.post('/api/notifications/mark-all-read', (_req: Request, res: Response) => {
-  dbState.notifications.forEach((n) => (n.read = true));
+app.post('/api/notifications/mark-all-read', (req: Request, res: Response) => {
+  const markActor = resolveActorServer(req);
+  const markAll = markActor.isSuperAdmin || Boolean(markActor.perms.isFullAdmin || markActor.perms.canClearLogs || markActor.perms.canManageSettings);
+  const own = markActor.account?.employeeId;
+  dbState.notifications.forEach((n) => {
+    if (markAll || (own && n.employeeId === own)) n.read = true;
+  });
   broadcastUpdate('Marked all notifications as read', 'notifications');
   return res.json({ success: true, notifications: filterVisibleItems(dbState.notifications) });
 });
@@ -3967,7 +4078,30 @@ app.post('/api/company/logo', (req: Request, res: Response) => {
 
 // 12. Kiosk Lock Password
 app.get('/api/kiosk/lock-password', (_req: Request, res: Response) => {
-  res.json({ success: true, password: dbState.kioskLockPassword });
+  res.json({ success: true, configured: Boolean((dbState.kioskLockPassword || '').trim()) });
+});
+
+// Kiosk unlock: the PIN is compared on the server; 5 wrong attempts lock the account out for 5 minutes.
+const kioskPinFailures = new Map<string, { count: number; until: number }>();
+app.post('/api/kiosk/verify-pin', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  const key = String(actor.account?.id || (actor.isSuperAdmin ? 'super' : req.ip));
+  const now = Date.now();
+  const f = kioskPinFailures.get(key);
+  if (f && f.until > now) {
+    return res.status(429).json({ success: false, message: 'Çok fazla hatalı deneme. 5 dakika sonra tekrar deneyin.' });
+  }
+  const pin = typeof req.body?.pin === 'string' ? req.body.pin.trim() : '';
+  const stored = String(dbState.kioskLockPassword || '').trim();
+  const a = crypto.createHash('sha256').update(pin).digest();
+  const b = crypto.createHash('sha256').update(stored).digest();
+  if (pin && stored && crypto.timingSafeEqual(a, b)) {
+    kioskPinFailures.delete(key);
+    return res.json({ success: true });
+  }
+  const count = (f && f.until <= now && f.count >= 5 ? 0 : f?.count || 0) + 1;
+  kioskPinFailures.set(key, { count, until: count >= 5 ? now + 5 * 60 * 1000 : 0 });
+  return res.status(401).json({ success: false, message: 'Hatalı kiosk şifresi.' });
 });
 
 app.post('/api/kiosk/lock-password', (req: Request, res: Response) => {
@@ -3975,13 +4109,17 @@ app.post('/api/kiosk/lock-password', (req: Request, res: Response) => {
   if (password && typeof password === 'string' && password.trim().length >= 4) {
     dbState.kioskLockPassword = password.trim();
     broadcastUpdate('Kiosk lock password updated', 'kioskLockPassword');
-    return res.json({ success: true, password: dbState.kioskLockPassword });
+    return res.json({ success: true });
   }
   return res.status(400).json({ success: false, message: 'Şifre en az 4 karakter olmalıdır.' });
 });
 
 // 13. Supervisor Assignments
-app.get('/api/supervisor-assignments', (_req: Request, res: Response) => {
+app.get('/api/supervisor-assignments', (req: Request, res: Response) => {
+  const saActor = resolveActorServer(req);
+  if (!saActor.isSuperAdmin && (saActor.account?.role || 'personel') === 'personel') {
+    return res.status(403).json({ success: false, message: 'Bu bilgiye erişim yetkiniz yok.' });
+  }
   res.json({ success: true, assignments: dbState.supervisorAssignments });
 });
 
@@ -4205,6 +4343,10 @@ app.post('/api/user/theme', (req: Request, res: Response) => {
 
   if (idx < 0) {
     return res.status(404).json({ success: false, message: 'Kullanıcı hesabı bulunamadı.' });
+  }
+  const themeActor = resolveActorServer(req);
+  if (!themeActor.isSuperAdmin && !themeActor.perms.canManagePermissions && dbState.accounts[idx].id !== themeActor.account?.id) {
+    return res.status(403).json({ success: false, message: 'Yalnızca kendi temanızı değiştirebilirsiniz.' });
   }
 
   const updatedAt = new Date().toISOString();
@@ -4594,7 +4736,13 @@ app.get('/api/employee-shifts', (req: Request, res: Response) => {
     ? dbState.employee_shifts
     : [];
 
+  const esActor = resolveActorServer(req);
+  const esTeam = getSupervisorTeamIdsServer(esActor);
+  const esOwn = esActor.account?.employeeId;
+  const esPlain = !esActor.isSuperAdmin && (esActor.account?.role || 'personel') === 'personel' && !canSeeOthersPersonalDataServer(esActor);
   const filtered = allAssignments.filter((item) => {
+    if (esPlain && item.employeeId !== esOwn) return false;
+    if (esTeam && !esTeam.has(item.employeeId)) return false;
     if (employeeId && item.employeeId !== employeeId) return false;
     if (startDate && item.date < startDate) return false;
     if (endDate && item.date > endDate) return false;
@@ -4945,7 +5093,11 @@ function syncSupervisorAssignmentsFromManagerIdsServer(): void {
   }
 }
 
-app.get('/api/manager-hierarchy', (_req: Request, res: Response) => {
+app.get('/api/manager-hierarchy', (req: Request, res: Response) => {
+  const mhActor = resolveActorServer(req);
+  if (!mhActor.isSuperAdmin && (mhActor.account?.role || 'personel') === 'personel') {
+    return res.status(403).json({ success: false, message: 'Bu bilgiye erişim yetkiniz yok.' });
+  }
   const activeEmps = filterVisibleItems(dbState.employees).filter((e) => !isArchivedEmployeeServer(e));
   const activeAccs = filterVisibleItems(dbState.accounts).filter((a) => !isArchivedAccountServer(a) && a.isActive);
   const managers = activeAccs.filter(

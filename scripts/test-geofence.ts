@@ -59,7 +59,6 @@ async function main() {
       PORT: String(PORT),
       PDKS_DATA_DIR: dataDir,
       ADMIN_DEFAULT_PASSWORD: ADMIN_PASS,
-      VITE_ADMIN_DEFAULT_PASSWORD: ADMIN_PASS,
       SUPER_ADMIN_SESSION_SECRET: 'test-secret',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -360,6 +359,92 @@ async function main() {
     const empSnap2 = (await call('GET', '/api/db/sync', undefined, emp)).json;
     assert.ok(!JSON.stringify(empSnap2).includes('kvkkAcks'));
     ok('KVKK aydınlatma onayı sunucuda bir kez kaydediliyor; listeyi yalnızca yönetici görüyor');
+
+    // ---------- 8c) Denetim düzeltmeleri: kişisel veri, izin reddi, bildirim, birim amiri ----------
+    {
+      const empSnapA = (await call('GET', '/api/db/sync', undefined, emp)).json.data;
+      const others = empSnapA.employees.filter((e: any) => e.id !== empId);
+      assert.ok(others.length > 0);
+      for (const o of others) {
+        for (const f of ['tcNo', 'qrToken', 'phone', 'email', 'registeredMacAddress']) assert.equal(o[f], undefined, `${o.id}.${f} sızdı`);
+      }
+      const self = empSnapA.employees.find((e: any) => e.id === empId);
+      assert.ok(self.qrToken && self.tcNo, 'kişi kendi verisini görmeli');
+      const empList = (await call('GET', '/api/employees', undefined, emp)).json.employees;
+      assert.ok(empList.filter((e: any) => e.id !== empId).every((e: any) => e.tcNo === undefined && e.qrToken === undefined));
+      const adminView = (await call('GET', '/api/employees', undefined, admin)).json.employees;
+      assert.ok(adminView.every((e: any) => typeof e.tcNo === 'string'), 'İK tüm veriyi görmeli');
+      ok('Personel başkalarının TC no, QR kodu, telefon, e-posta ve cihaz bilgisini göremiyor (yalnızca kendisininkini); İK görüyor');
+
+      // A staff member cannot reject someone else's leave
+      const otherLeave = (await call('GET', '/api/leaves', undefined, admin)).json.leaves.find((l: any) => l.employeeId !== empId && l.status === 'pending');
+      if (otherLeave) {
+        const rej = await call('POST', `/api/leaves/${otherLeave.id}/reject`, { reason: 'x' }, emp);
+        assert.equal(rej.status, 403);
+        assert.equal((await call('GET', '/api/leaves', undefined, admin)).json.leaves.find((l: any) => l.id === otherLeave.id).status, 'pending');
+      } else {
+        assert.equal((await call('POST', '/api/leaves/LV-YOK/reject', {}, emp)).status, 403);
+      }
+      ok('Personel başkasının izin talebini reddedemiyor (403)');
+
+      // Notifications: no spoofed broadcast / notification for others; mark-all-read only marks own
+      const spoof = await call('POST', '/api/notifications', { title: 'İK DUYURUSU', message: 'Şifrenizi şu siteye girin', employeeId: '', severity: 'critical' }, emp);
+      assert.equal(spoof.status, 403);
+      const spoof2 = await call('POST', '/api/notifications', { title: 'x', message: 'x', employeeId: 'EMP-1003' }, emp);
+      assert.equal(spoof2.status, 403);
+      await call('POST', '/api/notifications', { id: 'NOTIF-T-OTHER', title: 'diğer', message: 'x', employeeId: 'EMP-1003', read: false, severity: 'info' }, admin);
+      await call('POST', '/api/notifications/mark-all-read', {}, emp);
+      const notifs = (await call('GET', '/api/notifications', undefined, admin)).json.notifications;
+      assert.equal(notifs.find((n: any) => n.id === 'NOTIF-T-OTHER').read, false, 'başkasının bildirimi okundu yapılmamalı');
+      const syncSpoof = await call('POST', '/api/db/sync', { updates: { notifications: [{ id: 'NOTIF-SPOOF', title: 'Genel duyuru', message: 'x', employeeId: '', read: false }] } }, emp);
+      assert.equal(syncSpoof.status, 200);
+      assert.ok(!(await call('GET', '/api/notifications', undefined, admin)).json.notifications.some((n: any) => n.id === 'NOTIF-SPOOF'));
+      ok('Personel genel veya başkası adına bildirim oluşturamıyor; "tümünü okundu yap" yalnızca kendi bildirimlerini etkiliyor');
+
+      // Unit manager sees only their team
+      const bTok = (await call('POST', '/api/auth/login', { username: 'birim.amiri', password: STAFF_PASS })).json.token as string;
+      const bSnap = (await call('GET', '/api/db/sync', undefined, bTok)).json.data;
+      const bAcc = bSnap.accounts.find((a: any) => a.username === 'birim.amiri');
+      const team = new Set<string>([bAcc.employeeId, ...(bAcc.assignedEmployeeIds || [])]);
+      for (const e of bSnap.employees) if (e.manager_id === bAcc.id) team.add(e.id);
+      const allRecs = (await call('GET', '/api/records', undefined, admin)).json.records;
+      assert.ok(allRecs.some((r: any) => !team.has(r.employeeId)), 'test verisinde ekip dışı kayıt olmalı');
+      assert.ok(bSnap.records.every((r: any) => team.has(r.employeeId)), 'birim amiri ekip dışı kayıt görmemeli');
+      const outsiderLeave = (await call('GET', '/api/leaves', undefined, admin)).json.leaves.find((l: any) => !team.has(l.employeeId) && l.status === 'pending');
+      if (outsiderLeave) assert.equal((await call('POST', `/api/leaves/${outsiderLeave.id}/approve`, {}, bTok)).status, 403);
+      ok('Birim amiri yalnızca kendi ekibinin kayıtlarını görüyor ve ekip dışı izinleri onaylayamıyor');
+    }
+
+    // ---------- 8d) Kiosk PIN'i, tema, organizasyon verisi, başlıklar ----------
+    {
+      const lp = await call('GET', '/api/kiosk/lock-password', undefined, admin);
+      assert.equal(lp.json.password, undefined, 'PIN istemciye gönderilmemeli');
+      assert.equal((await call('GET', '/api/db/sync', undefined, admin)).json.data.kioskLockPassword || '', '');
+      assert.equal((await call('POST', '/api/kiosk/lock-password', { password: '7391' }, admin)).status, 200);
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '7391' }, emp)).status, 403, 'personel kiosk PIN denemesi yapamaz');
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '0000' }, admin)).status, 401);
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '7391' }, admin)).status, 200);
+      for (let i = 0; i < 5; i++) await call('POST', '/api/kiosk/verify-pin', { pin: '1111' }, admin);
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '7391' }, admin)).status, 429, '5 hatalı denemeden sonra kilitlenmeli');
+      ok('Kiosk PIN\'i istemciye hiç gönderilmiyor, sunucuda doğrulanıyor; 5 hatalı denemeden sonra 5 dakika kilit');
+
+      const adminAccId = (await call('GET', '/api/db/sync', undefined, admin)).json.data.accounts.find((a: any) => a.role === 'ik_yoneticisi' || a.username === 'admin')?.id;
+      assert.equal((await call('POST', '/api/user/theme', { accountId: adminAccId, themeId: 'kurumsal_saf' }, emp)).status, 403);
+      assert.equal((await call('GET', '/api/manager-hierarchy', undefined, emp)).status, 403);
+      assert.equal((await call('GET', '/api/supervisor-assignments', undefined, emp)).status, 403);
+      const es = (await call('GET', '/api/employee-shifts', undefined, emp)).json;
+      const esList = es.assignments || es.employee_shifts || es.data || [];
+      assert.ok(Array.isArray(esList) && esList.every((x: any) => x.employeeId === empId), 'personel yalnızca kendi vardiyasını görmeli');
+      ok('Personel başkasının temasını değiştiremiyor; yönetici hiyerarşisini, amir atamalarını ve başkalarının vardiyalarını göremiyor');
+
+      const h = await fetch(`${BASE}/api/health`);
+      assert.equal(h.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(h.headers.get('x-frame-options'), 'SAMEORIGIN');
+      assert.equal(h.headers.get('x-powered-by'), null);
+      const big = await fetch(`${BASE}/api/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PDKS-Session-Token': admin }, body: JSON.stringify({ title: 'x'.repeat(7 * 1024 * 1024) }) });
+      assert.equal(big.status, 413);
+      ok('Güvenlik başlıkları gönderiliyor; olağan uç noktalarda 6 MB üzeri istek reddediliyor');
+    }
 
     // ---------- 9) Selfie saklama süresi (90 gün) ----------
     const selfieFile = path.join(dataDir, 'selfies', path.basename(selfieUrl));

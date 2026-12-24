@@ -788,7 +788,6 @@ function buildCurrentClientSnapshot(): PersistentVaultSnapshot {
     },
     companyWallQR: wallQr,
     companyLogo: localStorage.getItem(STORAGE_KEYS.COMPANY_LOGO) || undefined,
-    kioskLockPassword: localStorage.getItem(STORAGE_KEYS.KIOSK_LOCK_PASSWORD) || undefined,
     employees: safeParseJson<unknown[]>(localStorage.getItem(STORAGE_KEYS.EMPLOYEES), []),
     accounts: safeParseJson<unknown[]>(localStorage.getItem(STORAGE_KEYS.ACCOUNTS), []),
     shifts: safeParseJson<unknown[]>(localStorage.getItem(STORAGE_KEYS.SHIFTS), []),
@@ -844,9 +843,6 @@ function hydrateLocalStorageFromSnapshot(snapshot: PersistentVaultSnapshot): voi
     if (typeof snapshot.companyLogo === 'string' && snapshot.companyLogo.trim() && !snapshot.companyLogo.startsWith('blob:')) {
       safeSetLocalStorage(STORAGE_KEYS.COMPANY_LOGO, snapshot.companyLogo.trim());
       window.dispatchEvent(new CustomEvent('pdks-company-logo-updated', { detail: snapshot.companyLogo.trim() }));
-    }
-    if (typeof snapshot.kioskLockPassword === 'string' && snapshot.kioskLockPassword.trim()) {
-      safeSetLocalStorage(STORAGE_KEYS.KIOSK_LOCK_PASSWORD, snapshot.kioskLockPassword.trim());
     }
     if (Array.isArray(snapshot.employees) && snapshot.employees.length > 0) {
       safeSetLocalStorage(STORAGE_KEYS.EMPLOYEES, JSON.stringify(filterVisibleList(snapshot.employees as Employee[])));
@@ -1116,9 +1112,6 @@ export async function syncWithServer(force = false): Promise<boolean> {
             }
           }
 
-          if (typeof d.kioskLockPassword === 'string') {
-            try { localStorage.setItem(STORAGE_KEYS.KIOSK_LOCK_PASSWORD, d.kioskLockPassword); } catch {}
-          }
           if (Array.isArray(d.supervisorAssignments)) {
             try { localStorage.setItem(STORAGE_KEYS.SUPERVISOR_ASSIGNMENTS, JSON.stringify(d.supervisorAssignments)); } catch {}
           }
@@ -6236,20 +6229,40 @@ export const pdksStorage = {
   },
 
   // Kiosk Lockdown Password Management (Default from env or '1234')
-  getKioskLockPassword(): string {
-    const saved = localStorage.getItem(STORAGE_KEYS.KIOSK_LOCK_PASSWORD);
-    if (saved && saved.trim()) return saved.trim();
-    return DEFAULT_KIOSK_LOCK_PASSWORD;
+  // The kiosk PIN lives only on the server and is checked there; it is never stored in the browser.
+  async verifyKioskPin(pin: string): Promise<{ success: boolean; message?: string }> {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.KIOSK_LOCK_PASSWORD);
+      const res = await fetch('/api/kiosk/verify-pin', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+      });
+      const data = await res.json().catch(() => ({}));
+      return { success: res.ok && Boolean(data?.success), message: data?.message };
+    } catch {
+      return { success: false, message: 'Sunucuya ulaşılamadı; kiosk kilidi çevrimdışıyken açılamaz.' };
+    }
   },
 
-  setKioskLockPassword(newPassword: string): { success: boolean; message: string } {
+  async setKioskLockPassword(newPassword: string): Promise<{ success: boolean; message: string }> {
     const trimmed = (newPassword || '').trim();
     if (trimmed.length < 4) {
       return { success: false, message: 'Kiosk kilitleme şifresi en az 4 karakter olmalıdır.' };
     }
-    localStorage.setItem(STORAGE_KEYS.KIOSK_LOCK_PASSWORD, trimmed);
-    pushToServer('kioskLockPassword', trimmed);
-    window.dispatchEvent(new CustomEvent('pdks-data-synced'));
+    try {
+      const res = await fetch('/api/kiosk/lock-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: trimmed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        return { success: false, message: data?.message || 'Kiosk şifresi güncellenemedi (yetki gerekli).' };
+      }
+    } catch {
+      return { success: false, message: 'Sunucuya ulaşılamadı.' };
+    }
     return { success: true, message: 'Kiosk kilitleme şifresi başarıyla güncellendi.' };
   },
 
