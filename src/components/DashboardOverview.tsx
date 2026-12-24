@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { csvRow } from '../utils/csvSafe';
 import {
   Users,
   UserCheck,
@@ -338,7 +339,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
 
     const csvContent =
       'data:text/csv;charset=utf-8,\uFEFF' +
-      [headers.join(';'), ...rows.map((e) => e.join(';'))].join('\n');
+      [headers.join(';'), ...rows.map((e) => csvRow(e))].join('\n');
 
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');

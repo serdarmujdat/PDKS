@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { csvCell } from '../utils/csvSafe';
 import { ShieldCheck, Download, Clock } from 'lucide-react';
 
 interface AckRow {
@@ -87,7 +88,7 @@ export const KvkkCompliancePanel: React.FC = () => {
 
   const exportCsv = () => {
     if (!rows) return;
-    const esc = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const esc = (v: any) => csvCell(v);
     const lines = [
       ['Ad Soyad', 'Kullanıcı Adı', 'Unvan', 'Departman', 'Durum', 'Onay Zamanı', 'IP', 'Metin Sürümü'].map(esc).join(';'),
       ...rows.map((r) =>

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { csvRow } from '../utils/csvSafe';
 import {
   Download,
   Printer,
@@ -233,7 +234,7 @@ export const AnalyticsReports: React.FC = () => {
       [
         `Kurum / Şirket;${companyName};Dönem;${filter.startDate} - ${filter.endDate}`,
         headers.join(';'),
-        ...rows.map((row) => row.join(';')),
+        ...rows.map((row) => csvRow(row)),
       ].join('\n');
 
     const encodedUri = encodeURI(csvContent);

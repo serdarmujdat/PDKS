@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { csvRow } from '../utils/csvSafe';
 import {
   Clock,
   Calendar,
@@ -901,7 +902,7 @@ export const ShiftAndLeaveManagement: React.FC<ShiftAndLeaveManagementProps> = (
       s.breakMinutes,
       `"${s.workDays.join(', ')}"`,
     ]);
-    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\r\n');
+    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => csvRow(r))].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -932,7 +933,7 @@ export const ShiftAndLeaveManagement: React.FC<ShiftAndLeaveManagementProps> = (
       `"${lr.status === 'approved' ? 'Onaylandı' : lr.status === 'rejected' ? 'Reddedildi' : 'Bekliyor'}"`,
       `"${lr.appliedAt.split('T')[0]}"`,
     ]);
-    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\r\n');
+    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => csvRow(r))].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -963,7 +964,7 @@ export const ShiftAndLeaveManagement: React.FC<ShiftAndLeaveManagementProps> = (
         `"${emp.currentPresence === 'inside' ? 'İşyerinde' : emp.currentPresence === 'break' ? 'Molada' : 'Dışarıda'}"`,
       ];
     });
-    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => r.join(';'))].join('\r\n');
+    const csvContent = '\uFEFF' + [headers.join(';'), ...rows.map((r) => csvRow(r))].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

@@ -446,6 +446,44 @@ async function main() {
       ok('Güvenlik başlıkları gönderiliyor; olağan uç noktalarda 6 MB üzeri istek reddediliyor');
     }
 
+    // ---------- 8e) Sızma testi bulguları: kendi kendini onaylama, korunan alanlar, QR anahtarı ----------
+    {
+      const lv = await call('POST', '/api/leaves', { employeeId: empId, employeeName: 'x', type: 'annual', startDate: '2027-05-03', endDate: '2027-05-04', reason: 'x', status: 'approved', approvedBy: 'ben' }, emp);
+      assert.equal(lv.status, 200);
+      assert.equal(lv.json.leave.status, 'pending', 'personel izni onaylı oluşturamamalı');
+      await call('POST', '/api/db/sync', { updates: { leaves: [{ ...lv.json.leave, status: 'approved' }] } }, emp);
+      const lvNow = (await call('GET', '/api/leaves', undefined, admin)).json.leaves.find((l: any) => l.id === lv.json.leave.id);
+      assert.equal(lvNow.status, 'pending', 'senkronla kendi iznini onaylayamamalı');
+      const ot = await call('POST', '/api/overtime', { employeeId: empId, employeeName: 'x', date: '2026-12-20', startTime: '18:00', endTime: '22:00', hours: 4, reason: 'x', status: 'approved' }, emp);
+      assert.equal(ot.json.overtime.status, 'pending');
+      ok('Personel izin ve mesai taleplerini onaylı oluşturamıyor, senkronla kendi talebini onaylayamıyor');
+
+      const bTok2 = (await call('POST', '/api/auth/login', { username: 'birim.amiri', password: STAFF_PASS })).json.token as string;
+      const bAcc2 = (await call('GET', '/api/db/sync', undefined, bTok2)).json.data.accounts.find((a: any) => a.username === 'birim.amiri');
+      const ownLv = await call('POST', '/api/leaves', { employeeId: bAcc2.employeeId, employeeName: 'x', type: 'annual', startDate: '2027-06-01', endDate: '2027-06-02', reason: 'x' }, bTok2);
+      assert.equal(ownLv.json.leave.status, 'pending');
+      assert.equal((await call('POST', `/api/leaves/${ownLv.json.leave.id}/approve`, {}, bTok2)).status, 403);
+      const before = (await call('GET', '/api/leaves', undefined, admin)).json.leaves.length;
+      await call('POST', '/api/db/sync', { updates: { leaves: [] } }, bTok2);
+      assert.equal((await call('GET', '/api/leaves', undefined, admin)).json.leaves.length, before, 'birim amiri senkronla izinleri silememeli');
+      ok('Birim amiri kendi iznini onaylayamıyor ve senkronla izin kayıtlarını silemiyor');
+
+      const meNow = (await call('GET', '/api/db/sync', undefined, emp)).json.data.employees.find((e: any) => e.id === empId);
+      await call('POST', '/api/db/sync', { updates: { employees: [{ ...meNow, annualLeaveBalance: 999, fullName: 'Sahte Ad', avatar: 'data:image/png;base64,AAAA', avatarStatus: 'approved' }] } }, emp);
+      const meAfter = (await call('GET', '/api/employees', undefined, admin)).json.employees.find((e: any) => e.id === empId);
+      assert.notEqual(meAfter.annualLeaveBalance, 999);
+      assert.notEqual(meAfter.fullName, 'Sahte Ad');
+      assert.notEqual(meAfter.avatar, 'data:image/png;base64,AAAA');
+      ok('Personel izin bakiyesini, adını ve onaysız profil fotoğrafını senkronla değiştiremiyor');
+
+      const wq = (await call('GET', '/api/company/wall-qr', undefined, emp)).json.data;
+      assert.equal(wq.token, undefined);
+      assert.equal(wq.qrPayload, undefined);
+      assert.equal((await call('GET', '/api/db/sync', undefined, emp)).json.data.companyWallQR?.token, undefined);
+      assert.ok((await call('GET', '/api/company/wall-qr', undefined, admin)).json.data.token, 'yönetici anahtarı görmeli');
+      ok('Duvar QR anahtarı personele gönderilmiyor (yerinde okutulmalı); yönetici görüyor');
+    }
+
     // ---------- 9) Selfie saklama süresi (90 gün) ----------
     const selfieFile = path.join(dataDir, 'selfies', path.basename(selfieUrl));
     assert.ok(fs.existsSync(selfieFile));
