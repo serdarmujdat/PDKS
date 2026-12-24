@@ -4065,6 +4065,41 @@ function handleArchiveAccountRequest(req: Request, res: Response) {
   });
 }
 
+// Password reset: super admin / permission managers for any account; HR managers only for
+// staff-level accounts (personel, birim_amiri) so they can't take over other admin accounts.
+const HR_RESETTABLE_ROLES = new Set(['personel', 'birim_amiri']);
+const MIN_PASSWORD_LENGTH = 6;
+app.post('/api/accounts/:id/reset-password', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated) return res.status(401).json({ success: false, message: 'Oturum gerekli.' });
+  const target = dbState.accounts.find((a) => a.id === req.params.id);
+  if (!target || isHiddenSuperAdminItem(target) || isArchivedAccountServer(target)) {
+    return res.status(404).json({ success: false, message: 'Hesap bulunamadı.' });
+  }
+  const isManager = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin || actor.perms.canManagePermissions);
+  const isHr = actor.account?.role === 'ik_yoneticisi';
+  const isSelf = actor.account?.id === target.id;
+  if (!isManager && !(isHr && (HR_RESETTABLE_ROLES.has(String(target.role)) || isSelf))) {
+    return res.status(403).json({
+      success: false,
+      message: isHr
+        ? 'İK yöneticisi yalnızca personel ve birim amiri hesaplarının şifresini sıfırlayabilir.'
+        : 'Bu işlem için yetkiniz yok.',
+    });
+  }
+  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+  if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    return res.status(400).json({ success: false, message: `Şifre en az ${MIN_PASSWORD_LENGTH} karakter olmalıdır.` });
+  }
+  target.password = hashPasswordServer(newPassword);
+  (target as any).passwordChangedAt = new Date().toISOString();
+  (target as any).passwordResetBy = actor.actorName;
+  saveDatabase(dbState);
+  broadcastUpdate('password_reset', 'accounts');
+  console.log(`[security] ${actor.actorName} → @${target.username} şifresini sıfırladı.`);
+  return res.json({ success: true, message: `@${target.username} hesabının şifresi güncellendi.` });
+});
+
 app.post('/api/accounts/:id/archive', handleArchiveAccountRequest);
 app.delete('/api/accounts/:id', handleArchiveAccountRequest);
 

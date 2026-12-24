@@ -198,20 +198,16 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
     }
   };
 
-  const handleSaveNewPassword = (accId: string) => {
+  const handleSaveNewPassword = async (accId: string) => {
     if (!newPasswordValue.trim()) {
       setFeedback({ type: 'error', message: 'Şifre boş bırakılamaz.' });
       return;
     }
     const target = accounts.find((a) => a.id === accId);
     if (!target) return;
-    const res = pdksStorage.updateUserCredentials(
-      accId,
-      target.username,
-      newPasswordValue.trim()
-    );
+    const res = await pdksStorage.resetUserPasswordOnServer(accId, newPasswordValue.trim());
     if (res.success) {
-      setFeedback({ type: 'success', message: 'Şifre başarıyla güncellendi.' });
+      setFeedback({ type: 'success', message: `${res.message} Yeni şifreyi personele güvenli bir yoldan iletin.` });
       setEditingPasswordAccId(null);
       setNewPasswordValue('');
       onAccountsUpdated();
