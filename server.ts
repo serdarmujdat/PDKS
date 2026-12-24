@@ -695,6 +695,13 @@ const API_POLICIES: Array<{ method: string; pattern: RegExp; policy: ApiPolicy }
   { method: 'DELETE', pattern: /^\/api\/notifications$/, policy: hasPerm('canClearLogs') },
 ];
 
+const PASSWORD_CHANGE_ALLOWED: Array<{ method: string; pattern: RegExp }> = [
+  { method: 'POST', pattern: /^\/api\/auth\/change-password$/ },
+  { method: 'GET', pattern: /^\/api\/db\/sync$/ },
+  { method: 'GET', pattern: /^\/api\/kvkk\/status$/ },
+  { method: 'POST', pattern: /^\/api\/kvkk\/ack$/ },
+];
+
 app.use('/api', (req: Request, res: Response, next) => {
   const fullPath = `/api${req.path}`;
   const rule = API_POLICIES.find((r) => r.method === req.method && r.pattern.test(fullPath));
@@ -705,6 +712,18 @@ app.use('/api', (req: Request, res: Response, next) => {
   }
   if (rule && typeof rule.policy === 'function' && !rule.policy(actor, req)) {
     return res.status(403).json({ success: false, message: 'Bu işlem için yetkiniz yok.' });
+  }
+  // First login / after a reset: nothing but reading own data and changing the password until it is changed
+  if (
+    !actor.isSuperAdmin &&
+    (actor.account as any)?.mustChangePassword &&
+    !PASSWORD_CHANGE_ALLOWED.some((r) => r.method === req.method && r.pattern.test(fullPath))
+  ) {
+    return res.status(403).json({
+      success: false,
+      reason: 'PASSWORD_CHANGE_REQUIRED',
+      message: 'Devam etmeden önce şifrenizi değiştirmeniz gerekiyor.',
+    });
   }
   return next();
 });
@@ -1230,10 +1249,13 @@ function verifyPasswordServer(stored: unknown, plain: string): boolean {
   return crypto.timingSafeEqual(expected, actual);
 }
 /** Hashes every plaintext account password in place. Returns how many were converted. */
+const WEAK_DEFAULT_PASSWORDS = new Set(['123456', 'change_me_admin_password']);
 function hashPlaintextPasswordsServer(db: PDKSDatabase): number {
   let n = 0;
   for (const acc of db.accounts || []) {
     if (acc && typeof acc.password === 'string' && acc.password.trim() && !isPasswordHashServer(acc.password)) {
+      // Demo/default passwords must be changed at the next login
+      if (WEAK_DEFAULT_PASSWORDS.has(acc.password.trim())) (acc as any).mustChangePassword = true;
       acc.password = hashPasswordServer(acc.password.trim());
       n++;
     }
@@ -1490,6 +1512,7 @@ function mergePreservingServerArchivedAccounts(incoming: UserAccount[]): UserAcc
 }
 
 const SYNC_PROTECTED_ACCOUNT_FIELDS: Array<keyof UserAccount> = [
+  'mustChangePassword',
   'role',
   'formerRole',
   'customPermissions',
@@ -1625,10 +1648,19 @@ function mergeAccountsFromSyncServer(incoming: unknown, actor: ApiActor): UserAc
       if (!isExplicitNewerChange) {
         copy.password = existing.password;
         (copy as any).passwordChangedAt = (existing as any).passwordChangedAt;
+        (copy as any).mustChangePassword = (existing as any).mustChangePassword;
+      } else {
+        // Changed by its owner => requirement satisfied; changed by someone else => owner must change it
+        const changedBySelf = actor.account?.id === existing.id;
+        (copy as any).mustChangePassword = !changedBySelf;
       }
-    } else if (isPasswordHashServer(copy.password)) {
-      // New accounts must arrive with a plaintext password (hashed on save); never accept a client-made hash
-      copy.password = '';
+    } else {
+      if (isPasswordHashServer(copy.password)) {
+        // New accounts must arrive with a plaintext password (hashed on save); never accept a client-made hash
+        copy.password = '';
+      }
+      // A new account's password was chosen by an admin: the owner changes it at first login
+      (copy as any).mustChangePassword = true;
     }
     return copy;
   });
@@ -3981,6 +4013,7 @@ app.post('/api/accounts', (req: Request, res: Response) => {
   const idx = dbState.accounts.findIndex((a) => a.id === id || a.username.toLowerCase() === acc.username.toLowerCase());
   const linkedEmp = acc.employeeId ? dbState.employees.find((e) => e.id === acc.employeeId) : undefined;
   let savedAcc: UserAccount;
+  const prevPassword = idx >= 0 ? dbState.accounts[idx].password : '';
 
   if (idx >= 0) {
     const existing = dbState.accounts[idx];
@@ -4012,6 +4045,13 @@ app.post('/api/accounts', (req: Request, res: Response) => {
     };
     dbState.accounts.push(savedAcc);
   }
+  // Password set by an admin (new account or overwrite) => owner must change it at next login.
+  // A hash-looking value from a client is never accepted.
+  if (isPasswordHashServer(acc.password)) {
+    savedAcc.password = prevPassword;
+  }
+  (savedAcc as any).mustChangePassword = true;
+  (savedAcc as any).passwordChangedAt = new Date().toISOString();
   broadcastUpdate(`User account saved for @${savedAcc.username}`, 'accounts');
   return res.json({ success: true, account: savedAcc, accounts: filterVisibleItems(dbState.accounts), version: dbState.version });
 });
@@ -4065,6 +4105,33 @@ function handleArchiveAccountRequest(req: Request, res: Response) {
   });
 }
 
+// Self-service password change (also clears the first-login requirement)
+app.post('/api/auth/change-password', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated || actor.isSuperAdmin || !actor.account) {
+    return res.status(401).json({ success: false, message: 'Oturum gerekli.' });
+  }
+  const acc = dbState.accounts.find((a) => a.id === actor.account!.id);
+  if (!acc) return res.status(404).json({ success: false, message: 'Hesap bulunamadı.' });
+  const current = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword.trim() : '';
+  const next = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
+  if (!verifyPasswordServer(acc.password, current)) {
+    return res.status(400).json({ success: false, reason: 'CURRENT_PASSWORD_WRONG', message: 'Mevcut şifre hatalı.' });
+  }
+  if (next.length < 8 || !/[A-Za-zÇĞİÖŞÜçğıöşü]/.test(next) || !/\d/.test(next)) {
+    return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: 'Yeni şifre en az 8 karakter olmalı ve harf ile rakam içermelidir.' });
+  }
+  if (next === current || WEAK_DEFAULT_PASSWORDS.has(next) || next.toLowerCase() === String(acc.username).toLowerCase()) {
+    return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: 'Yeni şifre eskisiyle, kullanıcı adıyla veya varsayılan şifreyle aynı olamaz.' });
+  }
+  acc.password = hashPasswordServer(next);
+  (acc as any).passwordChangedAt = new Date().toISOString();
+  (acc as any).mustChangePassword = false;
+  saveDatabase(dbState);
+  broadcastUpdate('password_changed', 'accounts');
+  return res.json({ success: true, message: 'Şifreniz değiştirildi.' });
+});
+
 // Password reset: super admin / permission managers for any account; HR managers only for
 // staff-level accounts (personel, birim_amiri) so they can't take over other admin accounts.
 const HR_RESETTABLE_ROLES = new Set(['personel', 'birim_amiri']);
@@ -4094,6 +4161,8 @@ app.post('/api/accounts/:id/reset-password', (req: Request, res: Response) => {
   target.password = hashPasswordServer(newPassword);
   (target as any).passwordChangedAt = new Date().toISOString();
   (target as any).passwordResetBy = actor.actorName;
+  // A password someone else set must be changed by its owner at the next login
+  (target as any).mustChangePassword = !isSelf;
   saveDatabase(dbState);
   broadcastUpdate('password_reset', 'accounts');
   console.log(`[security] ${actor.actorName} → @${target.username} şifresini sıfırladı.`);
@@ -4244,6 +4313,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     success: true,
     message: 'Giriş başarılı.',
     token: userSessionToken,
+    mustChangePassword: Boolean((user as any).mustChangePassword),
     user: {
       id: user.id,
       username: user.username,

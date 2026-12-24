@@ -21,6 +21,7 @@ import { haversineMeters, verifyGeofence } from '../src/utils/geofence.ts';
 const PORT = 3999;
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN_PASS = 'test-admin-pass';
+const STAFF_PASS = 'Guclu2026x';
 const OFFICE = { latitude: 41.0451, longitude: 29.0072 };
 const RADIUS = 150;
 
@@ -109,7 +110,30 @@ async function main() {
     const adminLogin = await call('POST', '/api/auth/login', { username: 'admin', password: ADMIN_PASS });
     assert.equal(adminLogin.status, 200, JSON.stringify(adminLogin.json));
     const admin = adminLogin.json.token as string;
-    const empLogin = await call('POST', '/api/auth/login', { username: 'personel1', password: '123456' });
+    // ---------- 4a) İlk girişte şifre değiştirme zorunluluğu ----------
+    for (const u of ['personel1', 'personel3', 'birim.amiri']) {
+      const first = await call('POST', '/api/auth/login', { username: u, password: '123456' });
+      assert.equal(first.status, 200);
+      assert.equal(first.json.mustChangePassword, true, `${u} demo şifreyle işaretlenmeli`);
+      const t = first.json.token as string;
+      const blocked = await call('POST', '/api/attendance/mobile-punch', { scanMode: 'normal', scannedToken: 'x' }, t);
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.json.reason, 'PASSWORD_CHANGE_REQUIRED');
+      assert.equal((await call('GET', '/api/db/sync', undefined, t)).status, 200);
+      assert.equal((await call('POST', '/api/auth/change-password', { currentPassword: 'yanlis', newPassword: STAFF_PASS }, t)).status, 400);
+      assert.equal((await call('POST', '/api/auth/change-password', { currentPassword: '123456', newPassword: 'kisa1' }, t)).json.reason, 'WEAK_PASSWORD');
+      assert.equal((await call('POST', '/api/auth/change-password', { currentPassword: '123456', newPassword: 'sadeceharf' }, t)).json.reason, 'WEAK_PASSWORD');
+      const done = await call('POST', '/api/auth/change-password', { currentPassword: '123456', newPassword: STAFF_PASS }, t);
+      assert.equal(done.status, 200, JSON.stringify(done.json));
+      assert.notEqual((await call('POST', '/api/attendance/mobile-punch', { scanMode: 'normal', scannedToken: 'x' }, t)).json.reason, 'PASSWORD_CHANGE_REQUIRED');
+      assert.equal((await call('POST', '/api/auth/login', { username: u, password: '123456' })).status, 401);
+      const again = await call('POST', '/api/auth/login', { username: u, password: STAFF_PASS });
+      assert.equal(again.json.mustChangePassword, false);
+    }
+    assert.equal(adminLogin.json.mustChangePassword, false, 'güçlü şifreli yönetici işaretlenmemeli');
+    ok('Demo şifreli hesaplar ilk girişte şifre değiştirmeye zorlanıyor: değiştirene kadar işlem 403; zayıf şifre reddediliyor; değişince engel kalkıyor');
+
+    const empLogin = await call('POST', '/api/auth/login', { username: 'personel1', password: STAFF_PASS });
     assert.equal(empLogin.status, 200);
     const emp = empLogin.json.token as string;
     const empId = empLogin.json.user.employeeId as string;
@@ -291,7 +315,7 @@ async function main() {
     assert.match(selfieUrl, /^\/api\/selfies\/[A-Za-z0-9_-]+\.jpg$/);
     ok('Selfie + yarıçap içi konum KABUL EDİLDİ; selfie tek başına konum kontrolünü aşmıyor');
 
-    const other = (await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).json.token as string;
+    const other = (await call('POST', '/api/auth/login', { username: 'personel3', password: STAFF_PASS })).json.token as string;
     const getImg = async (token?: string) =>
       (await fetch(`${BASE}${selfieUrl}`, { headers: token ? { 'X-PDKS-Session-Token': token } : {} })).status;
     assert.equal(await getImg(), 401);
@@ -373,24 +397,24 @@ async function main() {
     assert.ok(adminSnap.json.data.accounts.every((a: any) => a.password === undefined));
     assert.equal((await call('POST', '/api/auth/login', { username: 'personel1', password: 'yanlis' })).status, 401);
     // A user changes their OWN password via sync (plaintext in, hash stored); old one stops working
-    const p3tok = (await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).json.token as string;
+    const p3tok = (await call('POST', '/api/auth/login', { username: 'personel3', password: STAFF_PASS })).json.token as string;
     const p3snap = (await call('GET', '/api/db/sync', undefined, p3tok)).json.data;
     const p3acc = p3snap.accounts.find((a: any) => a.username === 'personel3');
     assert.equal(p3acc.password, undefined);
     // A stale copy (no passwordChangedAt — e.g. demo/old localStorage) must NOT overwrite the real password
     await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'eski-yerel-kopya' }] } }, p3tok);
     assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'eski-yerel-kopya' })).status, 401);
-    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).status, 200);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: STAFF_PASS })).status, 200);
     const chg = await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'YeniSifre42', passwordChangedAt: new Date().toISOString() }] } }, p3tok);
     assert.equal(chg.status, 200);
-    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).status, 401);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: STAFF_PASS })).status, 401);
     assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).status, 200);
     const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'pdks-database.json'), 'utf8')).accounts.find((a: any) => a.id === p3acc.id).password;
     assert.ok(stored.startsWith('scrypt$') && !stored.includes('YeniSifre42'));
     // A client cannot plant a known hash
     await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'scrypt$AAAA$BBBB', passwordChangedAt: new Date(Date.now() + 1000).toISOString() }] } }, p3tok);
     // Replaying an OLDER explicit change is ignored too
-    await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: '123456', passwordChangedAt: new Date(Date.now() - 3600e3).toISOString() }] } }, p3tok);
+    await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: STAFF_PASS, passwordChangedAt: new Date(Date.now() - 3600e3).toISOString() }] } }, p3tok);
     assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).status, 200);
     // Hesap/personel ana verisi uç noktaları artık yetki istiyor (önceden her oturum açabiliyordu)
     const adminAcc = adminSnap.json.data.accounts.find((a: any) => a.username === 'admin');
@@ -408,17 +432,19 @@ async function main() {
     const otherHr = accsForReset.find((a: any) => a.username === 'admin');
     assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: '123' }, admin2)).status, 400);
     assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'Sifirla99' }, admin2)).status, 200);
-    assert.equal((await call('POST', '/api/auth/login', { username: pers4.username, password: 'Sifirla99' })).status, 200);
+    const pers4Login = await call('POST', '/api/auth/login', { username: pers4.username, password: 'Sifirla99' });
+    assert.equal(pers4Login.status, 200);
+    assert.equal(pers4Login.json.mustChangePassword, true, 'İK sıfırladıktan sonra personel şifresini değiştirmeli');
     const p3tok2 = (await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).json.token as string;
     assert.equal((await call('POST', `/api/accounts/${otherHr.id}/reset-password`, { newPassword: 'ele-gecir' }, p3tok2)).status, 403);
     assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'ele-gecir' }, p3tok2)).status, 403);
     const birim = accsForReset.find((a: any) => a.role === 'birim_amiri');
-    const birimLogin = await call('POST', '/api/auth/login', { username: birim.username, password: '123456' }); const birimTok = birimLogin.json.token as string;
+    const birimLogin = await call('POST', '/api/auth/login', { username: birim.username, password: STAFF_PASS }); const birimTok = birimLogin.json.token as string;
     const birimTry = await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'ele-gecir' }, birimTok); assert.equal(birimTry.status, 403);
     ok('İK yöneticisi personel şifresini sıfırlayabiliyor (en az 6 karakter); personel ve birim amiri başkasının şifresini sıfırlayamıyor');
 
     // ---------- 10) Kayıt saklama süresi ----------
-    const emp2 = (await call('POST', '/api/auth/login', { username: 'personel1', password: '123456' })).json.token as string;
+    const emp2 = (await call('POST', '/api/auth/login', { username: 'personel1', password: STAFF_PASS })).json.token as string;
     assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, emp2)).status, 403);
     assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 30 }, admin2)).status, 400);
     const setRet = await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, admin2);

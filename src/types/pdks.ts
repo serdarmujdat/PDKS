@@ -130,6 +130,8 @@ export interface UserAccount {
   password: string;
   /** Şifrenin en son kasıtlı olarak değiştirildiği zaman (sunucu yalnızca daha yeni değişikliği kabul eder) */
   passwordChangedAt?: string;
+  /** Sunucu tarafından yönetilir: ilk girişte / sıfırlamadan sonra şifre değiştirilmeli */
+  mustChangePassword?: boolean;
   employeeId: string;
   name: string;
   role: UserRole;
