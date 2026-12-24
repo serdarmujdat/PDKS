@@ -4304,6 +4304,24 @@ export const pdksStorage = {
     };
   },
 
+  /** Server-side password reset (HR: staff accounts only). The password never stays in localStorage. */
+  async resetUserPasswordOnServer(accountId: string, newPassword: string): Promise<{ success: boolean; message: string }> {
+    try {
+      const res = await fetch(`/api/accounts/${encodeURIComponent(accountId)}/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        return { success: false, message: json?.message || 'Şifre sunucuda güncellenemedi.' };
+      }
+      return { success: true, message: json.message || 'Şifre güncellendi.' };
+    } catch {
+      return { success: false, message: 'Sunucuya ulaşılamadı; şifre değiştirilmedi.' };
+    }
+  },
+
   updateUserPassword(accountId: string, newPassword: string): { success: boolean; message: string } {
     const allCurrent = this.getAllUserAccountsIncludingArchived();
     const accounts = allCurrent.filter((a) => !isArchivedAccount(a));

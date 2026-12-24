@@ -402,6 +402,21 @@ async function main() {
     ok('Şifreler sunucuda scrypt hash olarak saklanıyor (eski düz metinler açılışta dönüştürüldü); hiçbir yanıtta şifre/hash yok; şifre değişikliği çalışıyor; eski/yerel şifre kopyası sync ile gerçek şifrenin üzerine yazamıyor');
     ok('Personel, POST /api/accounts ile yöneticinin şifresini/rolünü ya da POST /api/employees ile başkasının kaydını değiştiremiyor (403)');
 
+    // ---------- 9c) İK şifre sıfırlama ----------
+    const accsForReset = (await call('GET', '/api/db/sync', undefined, admin2)).json.data.accounts;
+    const pers4 = accsForReset.find((a: any) => a.role === 'personel' && !['personel1', 'personel3'].includes(a.username));
+    const otherHr = accsForReset.find((a: any) => a.username === 'admin');
+    assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: '123' }, admin2)).status, 400);
+    assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'Sifirla99' }, admin2)).status, 200);
+    assert.equal((await call('POST', '/api/auth/login', { username: pers4.username, password: 'Sifirla99' })).status, 200);
+    const p3tok2 = (await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).json.token as string;
+    assert.equal((await call('POST', `/api/accounts/${otherHr.id}/reset-password`, { newPassword: 'ele-gecir' }, p3tok2)).status, 403);
+    assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'ele-gecir' }, p3tok2)).status, 403);
+    const birim = accsForReset.find((a: any) => a.role === 'birim_amiri');
+    const birimLogin = await call('POST', '/api/auth/login', { username: birim.username, password: '123456' }); const birimTok = birimLogin.json.token as string;
+    const birimTry = await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'ele-gecir' }, birimTok); assert.equal(birimTry.status, 403);
+    ok('İK yöneticisi personel şifresini sıfırlayabiliyor (en az 6 karakter); personel ve birim amiri başkasının şifresini sıfırlayamıyor');
+
     // ---------- 10) Kayıt saklama süresi ----------
     const emp2 = (await call('POST', '/api/auth/login', { username: 'personel1', password: '123456' })).json.token as string;
     assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, emp2)).status, 403);
