@@ -320,8 +320,12 @@ async function main() {
     assert.equal((await call('POST', '/api/kvkk/ack', {}, emp)).status, 200);
     assert.equal((await call('GET', '/api/kvkk/status', undefined, emp)).json.acknowledged, true);
     assert.equal((await call('GET', '/api/kvkk/acks', undefined, emp)).status, 403);
-    const acks = (await call('GET', '/api/kvkk/acks', undefined, admin)).json.data;
-    assert.equal(acks.filter((x: any) => x.username === 'personel1').length, 1);
+    const ackRes = (await call('GET', '/api/kvkk/acks', undefined, admin)).json;
+    assert.equal(ackRes.data.filter((x: any) => x.username === 'personel1').length, 1);
+    const p1 = ackRes.accounts.find((x: any) => x.username === 'personel1');
+    const p3 = ackRes.accounts.find((x: any) => x.username === 'personel3');
+    assert.ok(p1.acknowledgedAt && !p3.acknowledgedAt);
+    assert.ok(!('password' in p1));
     const empSnap2 = (await call('GET', '/api/db/sync', undefined, emp)).json;
     assert.ok(!JSON.stringify(empSnap2).includes('kvkkAcks'));
     ok('KVKK aydınlatma onayı sunucuda bir kez kaydediliyor; listeyi yalnızca yönetici görüyor');
@@ -341,6 +345,9 @@ async function main() {
     const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
     const target = db.records.find((r: any) => r.id === withSelfie.json.record.id);
     target.timestamp = old.toISOString();
+    const veryOld = { ...db.records.find((r: any) => r.id !== target.id), id: 'REC-VERY-OLD', selfieUrl: undefined };
+    veryOld.timestamp = new Date(Date.now() - 400 * 24 * 3600 * 1000).toISOString();
+    db.records.push(veryOld);
     fs.writeFileSync(dbFile, JSON.stringify(db));
     server = startServer();
     attachLog();
@@ -353,7 +360,60 @@ async function main() {
     assert.ok(aged, 'kayıt silinmemeli');
     assert.equal(aged.selfieUrl, undefined);
     assert.ok(aged.selfieDeletedAt);
+    assert.ok((await call('GET', '/api/records', undefined, admin2)).json.records.some((r: any) => r.id === 'REC-VERY-OLD'), 'saklama kapalıyken kayıt silinmemeli');
     ok('90 günden eski selfie dosyası otomatik silindi; giriş/çıkış kaydı korunuyor, yeni selfie\'lere dokunulmuyor');
+
+    // ---------- 9b) Şifreler hash'li ----------
+    const dbNow = JSON.parse(fs.readFileSync(path.join(dataDir, 'pdks-database.json'), 'utf8'));
+    assert.ok(dbNow.accounts.length > 0 && dbNow.accounts.every((a: any) => String(a.password).startsWith('scrypt$')), 'tüm şifreler hash olmalı');
+    assert.ok(!JSON.stringify(dbNow.accounts).includes('"123456"'));
+    const adminSnap = await call('GET', '/api/db/sync', undefined, admin2);
+    const accList = await call('GET', '/api/accounts', undefined, admin2);
+    assert.ok(!JSON.stringify(adminSnap.json).includes('scrypt$') && !JSON.stringify(accList.json).includes('scrypt$'));
+    assert.ok(adminSnap.json.data.accounts.every((a: any) => a.password === undefined));
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel1', password: 'yanlis' })).status, 401);
+    // A user changes their OWN password via sync (plaintext in, hash stored); old one stops working
+    const p3tok = (await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).json.token as string;
+    const p3snap = (await call('GET', '/api/db/sync', undefined, p3tok)).json.data;
+    const p3acc = p3snap.accounts.find((a: any) => a.username === 'personel3');
+    assert.equal(p3acc.password, undefined);
+    // A stale copy (no passwordChangedAt — e.g. demo/old localStorage) must NOT overwrite the real password
+    await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'eski-yerel-kopya' }] } }, p3tok);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'eski-yerel-kopya' })).status, 401);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).status, 200);
+    const chg = await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'YeniSifre42', passwordChangedAt: new Date().toISOString() }] } }, p3tok);
+    assert.equal(chg.status, 200);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).status, 401);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).status, 200);
+    const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'pdks-database.json'), 'utf8')).accounts.find((a: any) => a.id === p3acc.id).password;
+    assert.ok(stored.startsWith('scrypt$') && !stored.includes('YeniSifre42'));
+    // A client cannot plant a known hash
+    await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'scrypt$AAAA$BBBB', passwordChangedAt: new Date(Date.now() + 1000).toISOString() }] } }, p3tok);
+    // Replaying an OLDER explicit change is ignored too
+    await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: '123456', passwordChangedAt: new Date(Date.now() - 3600e3).toISOString() }] } }, p3tok);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).status, 200);
+    // Hesap/personel ana verisi uç noktaları artık yetki istiyor (önceden her oturum açabiliyordu)
+    const adminAcc = adminSnap.json.data.accounts.find((a: any) => a.username === 'admin');
+    const hijack = await call('POST', '/api/accounts', { ...adminAcc, password: 'ele-gecirildi' }, p3tok);
+    assert.equal(hijack.status, 403);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'admin', password: ADMIN_PASS })).status, 200);
+    const empHijack = await call('POST', '/api/employees', { id: 'EMP-1001', fullName: 'X', currentPresence: 'inside' }, p3tok);
+    assert.equal(empHijack.status, 403);
+    ok('Şifreler sunucuda scrypt hash olarak saklanıyor (eski düz metinler açılışta dönüştürüldü); hiçbir yanıtta şifre/hash yok; şifre değişikliği çalışıyor; eski/yerel şifre kopyası sync ile gerçek şifrenin üzerine yazamıyor');
+    ok('Personel, POST /api/accounts ile yöneticinin şifresini/rolünü ya da POST /api/employees ile başkasının kaydını değiştiremiyor (403)');
+
+    // ---------- 10) Kayıt saklama süresi ----------
+    const emp2 = (await call('POST', '/api/auth/login', { username: 'personel1', password: '123456' })).json.token as string;
+    assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, emp2)).status, 403);
+    assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 30 }, admin2)).status, 400);
+    const setRet = await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, admin2);
+    assert.equal(setRet.status, 200, JSON.stringify(setRet.json));
+    assert.ok(setRet.json.purged.deletedRecords >= 1);
+    const recsNow = (await call('GET', '/api/records', undefined, admin2)).json.records;
+    assert.ok(!recsNow.some((r: any) => r.id === 'REC-VERY-OLD'), '400 günlük kayıt silinmeli');
+    assert.ok(recsNow.some((r: any) => r.id === withSelfie.json.record.id), '100 günlük kayıt kalmalı');
+    assert.equal((await call('GET', '/api/kvkk/retention', undefined, admin2)).json.recordRetentionDays, 365);
+    ok('Kayıt saklama süresi: varsayılan kapalı; 365 gün ayarlanınca daha eski kayıtlar silindi, yenileri kaldı; personel değiştiremez, 365 günden kısa süre reddedilir');
 
     console.log(`\nKonum & güvenlik testleri\n${results.join('\n')}\n\n${passed} test geçti.`);
   } finally {

@@ -49,6 +49,7 @@ import { useTheme } from '../contexts/ThemeContext';
 import { NotificationCenter } from './NotificationCenter';
 import { CompanyLogoImage } from './CompanyLogoImage';
 import { CompanySettingsPanel } from './CompanySettingsPanel';
+import { KvkkCompliancePanel } from './KvkkCompliancePanel';
 
 interface DashboardOverviewProps {
   onNavigateToKiosk: () => void;
@@ -552,6 +553,8 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
           onCompanyUpdated={(updatedName) => setCompanyName(updatedName)}
         />
       )}
+
+      {(isSuperAdmin || activeUser.role === 'ik_yoneticisi') && <KvkkCompliancePanel />}
 
 
       {/* Primary KPI Grid (Tabular numerals enforced, Mobile Optimized) */}

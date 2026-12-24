@@ -127,7 +127,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
   };
 
   const handleCopyCredentials = (acc: UserAccount) => {
-    const text = `${companyName} · PDKS Giriş Bilgileri\nKullanıcı Adı: ${acc.username}\nŞifre: ${acc.password}\nRol: ${
+    const text = `${companyName} · PDKS Giriş Bilgileri\nKullanıcı Adı: ${acc.username}\nŞifre: ${acc.password || '(size ayrıca iletilen şifre)'}\nRol: ${
       acc.role === 'personel' ? 'Personel (Kısıtlı Yetki)' : acc.role
     }\nGiriş URL: ${window.location.origin}`;
 
@@ -501,7 +501,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                           ) : (
                             <div className="flex items-center gap-1.5">
                               <span className="bg-white px-2 py-0.5 rounded text-slate-800 font-bold border border-slate-200 tracking-wider font-mono text-xs">
-                                {revealedPasswordAccIds.has(acc.id) ? acc.password : '••••••••'}
+                                {revealedPasswordAccIds.has(acc.id) && acc.password ? acc.password : '••••••••'}
                               </span>
                               <button
                                 type="button"
@@ -515,7 +515,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                                 <button
                                   onClick={() => {
                                     setEditingPasswordAccId(acc.id);
-                                    setNewPasswordValue(acc.password);
+                                    setNewPasswordValue('');
                                   }}
                                   className="text-[10px] text-indigo-600 hover:text-indigo-800 font-sans font-semibold underline ml-0.5"
                                 >
@@ -777,7 +777,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                             ) : (
                               <div className="flex items-center gap-1.5">
                                 <span className="bg-slate-100 px-2 py-0.5 rounded text-slate-700 font-bold tracking-wider font-mono text-xs">
-                                  {revealedPasswordAccIds.has(acc.id) ? acc.password : '••••••••'}
+                                  {revealedPasswordAccIds.has(acc.id) && acc.password ? acc.password : '••••••••'}
                                 </span>
                                 <button
                                   type="button"
@@ -791,7 +791,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                                   <button
                                     onClick={() => {
                                       setEditingPasswordAccId(acc.id);
-                                      setNewPasswordValue(acc.password);
+                                      setNewPasswordValue('');
                                     }}
                                     className="text-[10px] text-indigo-600 hover:text-indigo-800 underline ml-0.5"
                                     title="Şifreyi Değiştir"

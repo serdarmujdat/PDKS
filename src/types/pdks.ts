@@ -128,6 +128,8 @@ export interface UserAccount {
   id: string;
   username: string;
   password: string;
+  /** Şifrenin en son kasıtlı olarak değiştirildiği zaman (sunucu yalnızca daha yeni değişikliği kabul eder) */
+  passwordChangedAt?: string;
   employeeId: string;
   name: string;
   role: UserRole;
