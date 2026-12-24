@@ -671,12 +671,12 @@ export const KioskTerminal: React.FC<KioskTerminalProps> = ({
   };
 
   // Kiosk Lockdown Password Verification Handler
-  const handleVerifyLockdownPassword = (e: React.FormEvent) => {
+  const handleVerifyLockdownPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const correctPin = pdksStorage.getKioskLockPassword();
     const entered = lockdownPasswordInput.trim();
-    // HR account passwords are hashed on the server and never reach the kiosk; only the kiosk PIN unlocks.
-    if (entered && entered === (correctPin || '').trim()) {
+    // The kiosk PIN is checked on the server and never reaches the browser.
+    const check = entered ? await pdksStorage.verifyKioskPin(entered) : { success: false, message: undefined };
+    if (check.success) {
       setIsLockdownModalOpen(false);
       setLockdownPasswordInput('');
       setLockdownError(null);
@@ -685,14 +685,14 @@ export const KioskTerminal: React.FC<KioskTerminalProps> = ({
       }
     } else {
       playErrorBuzzer();
-      setLockdownError('Hatalı İK Şifresi! Kiosk kilitli kalmaya devam ediyor.');
+      setLockdownError(check.message || 'Hatalı kiosk şifresi! Kiosk kilitli kalmaya devam ediyor.');
     }
   };
 
   // Kiosk Lockdown Password Update Handler (İK Yöneticisi)
-  const handleChangeLockdownPassword = (e: React.FormEvent) => {
+  const handleChangeLockdownPassword = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = pdksStorage.setKioskLockPassword(newLockdownPassword);
+    const res = await pdksStorage.setKioskLockPassword(newLockdownPassword);
     if (res.success) {
       setLockdownSuccessToast('Kiosk kilitleme şifresi başarıyla güncellendi.');
       setShowPasswordChangeModal(false);
@@ -1813,7 +1813,7 @@ export const KioskTerminal: React.FC<KioskTerminalProps> = ({
                   className="w-full text-center text-sm font-mono px-3 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
                 <span className="text-[10px] text-slate-400 mt-1 block">
-                  Kayıtlı aktif şifre: <strong className="font-mono text-slate-700">{pdksStorage.getKioskLockPassword()}</strong>
+                  Mevcut şifre güvenlik nedeniyle gösterilmez; yalnızca sunucuda saklanır.
                 </span>
               </div>
 

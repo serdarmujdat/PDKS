@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Image as ImageIcon, Upload, Check, X, Shield, Lock, RefreshCw, AlertCircle, CheckCircle2, Sparkles, Cloud } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { CurrentUser } from '../types/pdks';
-import { pdksStorage, DEFAULT_COMPANY_LOGO, DEFAULT_ADMIN_PASSWORD } from '../services/storage';
+import { pdksStorage, DEFAULT_COMPANY_LOGO } from '../services/storage';
 import { CompanyLogoImage } from './CompanyLogoImage';
 import {
   isFirebaseConfigured,
@@ -113,9 +113,9 @@ export const CompanyLogoModal: React.FC<CompanyLogoModalProps> = ({
     const hrAccounts = pdksStorage
       .getUserAccounts()
       .filter((a) => a.isActive && a.role === 'ik_yoneticisi');
-    const isValidHrPassword =
-      hrAccounts.some((a) => a.password === hrPassword) ||
-      (hrPassword.length > 0 && hrPassword === DEFAULT_ADMIN_PASSWORD);
+    // Account passwords are hashed on the server and never stored in the browser, so this only matches a
+    // legacy local copy; the server itself enforces the settings permission on POST /api/company/logo.
+    const isValidHrPassword = hrPassword.length > 0 && hrAccounts.some((a) => a.password && a.password === hrPassword);
 
     if (isValidHrPassword) {
       setIsHrVerified(true);
@@ -125,7 +125,7 @@ export const CompanyLogoModal: React.FC<CompanyLogoModalProps> = ({
       });
       setTimeout(() => setFeedback(null), 3000);
     } else {
-      setAuthError('Hatalı İK Şifresi. Logo yükleme yetkisi yalnızca İnsan Kaynakları yöneticisine aittir.');
+      setAuthError('Logo yükleme yetkisi yalnızca İnsan Kaynakları yöneticisine aittir. Lütfen İK hesabıyla giriş yapın.');
     }
   };
 

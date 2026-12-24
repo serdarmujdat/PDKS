@@ -416,6 +416,37 @@ async function main() {
       ok('Birim amiri yalnızca kendi ekibinin kayıtlarını görüyor ve ekip dışı izinleri onaylayamıyor');
     }
 
+    // ---------- 8d) Kiosk PIN'i, tema, organizasyon verisi, başlıklar ----------
+    {
+      const lp = await call('GET', '/api/kiosk/lock-password', undefined, admin);
+      assert.equal(lp.json.password, undefined, 'PIN istemciye gönderilmemeli');
+      assert.equal((await call('GET', '/api/db/sync', undefined, admin)).json.data.kioskLockPassword || '', '');
+      assert.equal((await call('POST', '/api/kiosk/lock-password', { password: '7391' }, admin)).status, 200);
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '7391' }, emp)).status, 403, 'personel kiosk PIN denemesi yapamaz');
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '0000' }, admin)).status, 401);
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '7391' }, admin)).status, 200);
+      for (let i = 0; i < 5; i++) await call('POST', '/api/kiosk/verify-pin', { pin: '1111' }, admin);
+      assert.equal((await call('POST', '/api/kiosk/verify-pin', { pin: '7391' }, admin)).status, 429, '5 hatalı denemeden sonra kilitlenmeli');
+      ok('Kiosk PIN\'i istemciye hiç gönderilmiyor, sunucuda doğrulanıyor; 5 hatalı denemeden sonra 5 dakika kilit');
+
+      const adminAccId = (await call('GET', '/api/db/sync', undefined, admin)).json.data.accounts.find((a: any) => a.role === 'ik_yoneticisi' || a.username === 'admin')?.id;
+      assert.equal((await call('POST', '/api/user/theme', { accountId: adminAccId, themeId: 'kurumsal_saf' }, emp)).status, 403);
+      assert.equal((await call('GET', '/api/manager-hierarchy', undefined, emp)).status, 403);
+      assert.equal((await call('GET', '/api/supervisor-assignments', undefined, emp)).status, 403);
+      const es = (await call('GET', '/api/employee-shifts', undefined, emp)).json;
+      const esList = es.assignments || es.employee_shifts || es.data || [];
+      assert.ok(Array.isArray(esList) && esList.every((x: any) => x.employeeId === empId), 'personel yalnızca kendi vardiyasını görmeli');
+      ok('Personel başkasının temasını değiştiremiyor; yönetici hiyerarşisini, amir atamalarını ve başkalarının vardiyalarını göremiyor');
+
+      const h = await fetch(`${BASE}/api/health`);
+      assert.equal(h.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(h.headers.get('x-frame-options'), 'SAMEORIGIN');
+      assert.equal(h.headers.get('x-powered-by'), null);
+      const big = await fetch(`${BASE}/api/notifications`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-PDKS-Session-Token': admin }, body: JSON.stringify({ title: 'x'.repeat(7 * 1024 * 1024) }) });
+      assert.equal(big.status, 413);
+      ok('Güvenlik başlıkları gönderiliyor; olağan uç noktalarda 6 MB üzeri istek reddediliyor');
+    }
+
     // ---------- 9) Selfie saklama süresi (90 gün) ----------
     const selfieFile = path.join(dataDir, 'selfies', path.basename(selfieUrl));
     assert.ok(fs.existsSync(selfieFile));
