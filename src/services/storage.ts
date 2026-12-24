@@ -255,6 +255,24 @@ function setUserSessionToken(token?: string | null): void {
 
 // Attach the current session token to every same-origin /api request so the
 // server can authorize it (server enforces auth centrally).
+const MUST_CHANGE_PASSWORD_KEY = 'pdks_must_change_password_v1';
+export function getMustChangePasswordFlag(): boolean {
+  try {
+    return localStorage.getItem(MUST_CHANGE_PASSWORD_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+export function setMustChangePasswordFlag(on: boolean): void {
+  try {
+    if (on) localStorage.setItem(MUST_CHANGE_PASSWORD_KEY, '1');
+    else localStorage.removeItem(MUST_CHANGE_PASSWORD_KEY);
+  } catch {
+    // ignore
+  }
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('pdks-must-change-password', { detail: on }));
+}
+
 (function installApiAuthFetch() {
   if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
   const w = window as any;
@@ -271,7 +289,19 @@ function setUserSessionToken(token?: string | null): void {
         const userToken = getUserSessionToken();
         if (saToken && !headers.has('X-Super-Admin-Token')) headers.set('X-Super-Admin-Token', saToken);
         if (userToken && !headers.has('X-PDKS-Session-Token')) headers.set('X-PDKS-Session-Token', userToken);
-        return originalFetch(input, { ...(init || {}), headers });
+        return originalFetch(input, { ...(init || {}), headers }).then((res) => {
+          // Server says the password must be changed first (e.g. reset by HR while this session was open)
+          if (res.status === 403 && userToken) {
+            res
+              .clone()
+              .json()
+              .then((j) => {
+                if (j && j.reason === 'PASSWORD_CHANGE_REQUIRED') setMustChangePasswordFlag(true);
+              })
+              .catch(() => {});
+          }
+          return res;
+        });
       }
     } catch {
       // fall through to the original fetch
@@ -4412,6 +4442,7 @@ export const pdksStorage = {
         if (res.ok && json?.success && !json?.isSuperAdmin && json?.token) {
           setSuperAdminToken(null);
           setUserSessionToken(json.token);
+          setMustChangePasswordFlag(Boolean(json.mustChangePassword));
           // Authenticated snapshot (passwords are never shipped to clients). The server verified the
           // password, so the local session is opened for that account without any local password copy.
           await syncWithServer(true);
@@ -5439,9 +5470,28 @@ export const pdksStorage = {
     };
   },
 
+  /** Own password change (also satisfies the first-login requirement). */
+  async changeOwnPassword(currentPassword: string, newPassword: string): Promise<{ success: boolean; message: string }> {
+    try {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) return { success: false, message: json?.message || 'Şifre değiştirilemedi.' };
+      setMustChangePasswordFlag(false);
+      void syncWithServer(true);
+      return { success: true, message: json.message || 'Şifreniz değiştirildi.' };
+    } catch {
+      return { success: false, message: 'Sunucuya ulaşılamadı.' };
+    }
+  },
+
   logout(): void {
     setSuperAdminToken(null);
     setUserSessionToken(null);
+    setMustChangePasswordFlag(false);
     localStorage.setItem(STORAGE_KEYS.IS_LOGGED_OUT, 'true');
     localStorage.removeItem(STORAGE_KEYS.ACTIVE_USER);
     applyThemeToDocument(DEFAULT_THEME_ID);

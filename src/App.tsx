@@ -15,7 +15,8 @@ import { CompanyWallQRModal } from './components/CompanyWallQRModal';
 import { ThemeSettingsModal } from './components/ThemeSettingsModal';
 import { RolePermissionManagement } from './components/RolePermissionManagement';
 import { AppPageKey, CurrentUser } from './types/pdks';
-import { pdksStorage } from './services/storage';
+import { pdksStorage, getMustChangePasswordFlag } from './services/storage';
+import { ForcePasswordChange } from './components/ForcePasswordChange';
 import { useTheme } from './contexts/ThemeContext';
 import { RotateCcw, Printer, Image as ImageIcon, AlertTriangle, RefreshCw } from 'lucide-react';
 
@@ -234,6 +235,13 @@ export default function App() {
     setRefreshKey((prev) => prev + 1);
   };
 
+  const [mustChangePassword, setMustChangePassword] = useState<boolean>(() => getMustChangePasswordFlag());
+  useEffect(() => {
+    const onFlag = () => setMustChangePassword(getMustChangePasswordFlag());
+    window.addEventListener('pdks-must-change-password', onFlag);
+    return () => window.removeEventListener('pdks-must-change-password', onFlag);
+  }, []);
+
   const handleLogout = () => {
     pdksStorage.logout();
     setIsLoggedIn(false);
@@ -245,6 +253,10 @@ export default function App() {
     setCompanyLogo(newLogoUrl);
     setRefreshKey((prev) => prev + 1);
   };
+
+  if (isLoggedIn && mustChangePassword) {
+    return <ForcePasswordChange onLogout={handleLogout} userName={currentUser?.name} />;
+  }
 
   // TALEP: "Logo güzel olmuş fakat logo ekleme kısmı herkese açık olmasın ik yönetici sayfasında olsun"
   if (!isLoggedIn) {
