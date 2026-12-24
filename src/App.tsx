@@ -16,7 +16,7 @@ import { ThemeSettingsModal } from './components/ThemeSettingsModal';
 import { RolePermissionManagement } from './components/RolePermissionManagement';
 import { AppPageKey, CurrentUser } from './types/pdks';
 import { pdksStorage, getMustChangePasswordFlag } from './services/storage';
-import { ForcePasswordChange } from './components/ForcePasswordChange';
+import { ForcePasswordChange, ChangePasswordModal } from './components/ForcePasswordChange';
 import { useTheme } from './contexts/ThemeContext';
 import { RotateCcw, Printer, Image as ImageIcon, AlertTriangle, RefreshCw } from 'lucide-react';
 
@@ -236,6 +236,7 @@ export default function App() {
   };
 
   const [mustChangePassword, setMustChangePassword] = useState<boolean>(() => getMustChangePasswordFlag());
+  const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
   useEffect(() => {
     const onFlag = () => setMustChangePassword(getMustChangePasswordFlag());
     window.addEventListener('pdks-must-change-password', onFlag);
@@ -255,7 +256,7 @@ export default function App() {
   };
 
   if (isLoggedIn && mustChangePassword) {
-    return <ForcePasswordChange onLogout={handleLogout} userName={currentUser?.name} />;
+    return <ForcePasswordChange onLogout={handleLogout} userName={currentUser?.name} username={currentUser?.username} />;
   }
 
   // TALEP: "Logo güzel olmuş fakat logo ekleme kısmı herkese açık olmasın ik yönetici sayfasında olsun"
@@ -286,10 +287,15 @@ export default function App() {
           onOpenWallQR={pdksStorage.canAccessSettings(currentUser) ? () => setIsWallQRModalOpen(true) : undefined}
           onOpenLogoManager={() => setIsLogoModalOpen(true)}
           onOpenThemeSettings={() => setIsThemeModalOpen(true)}
+          onOpenChangePassword={currentUser && currentUser.role !== 'SUPER_ADMIN' ? () => setIsChangePasswordOpen(true) : undefined}
           activeTheme={activeTheme}
           companyLogo={companyLogo}
           companyName={companyName}
         />
+      )}
+
+      {isChangePasswordOpen && (
+        <ChangePasswordModal username={currentUser?.username} onClose={() => setIsChangePasswordOpen(false)} />
       )}
 
       {/* Main Content Area Protected by ErrorBoundary */}

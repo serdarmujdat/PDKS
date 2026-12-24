@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { Plus, Search, QrCode, Printer, Trash2, Edit2, Download, Check, X, Shield, Lock, ShieldAlert, Key, Camera, CheckCircle2, AlertCircle, Clock, MapPin, FileSpreadsheet, Smartphone, RotateCcw, Archive, History, Users, ArrowDownRight, ArrowUpRight, Coffee, FileText } from 'lucide-react';
 import { Employee, Department, Shift, CurrentUser, UserAccount, PresenceStatus, DeviceEntryApproval, AttendanceRecord, UserRole } from '../types/pdks';
 import { pdksStorage, slugifyNameToUsername, normalizeUsername, getTodayString } from '../services/storage';
+import { validatePassword, generateTempPassword } from '../utils/passwordPolicy';
+import { PasswordRuleList } from './PasswordRuleList';
 import { generateQRDataURL } from '../utils/qr';
 import { optimizeAvatarImageFile, sanitizeAvatarUrl } from '../utils/imageOptimizer';
 import { UserAccountsModal } from './UserAccountsModal';
@@ -88,7 +90,7 @@ export const EmployeeManagement: React.FC<EmployeeManagementProps> = ({ currentU
   // Account creation toggle inside New Employee Modal
   const [createAccountWithEmp, setCreateAccountWithEmp] = useState(true);
   const [accountUsername, setAccountUsername] = useState('');
-  const [accountPassword, setAccountPassword] = useState('123456');
+  const [accountPassword, setAccountPassword] = useState(() => generateTempPassword());
 
   const loadArchivedData = async () => {
     const activeUsr = propUser || pdksStorage.getActiveUser();
@@ -299,6 +301,11 @@ export const EmployeeManagement: React.FC<EmployeeManagementProps> = ({ currentU
           }
           desiredUsername = `${desiredUsername}.${nextNum}`;
         }
+        const pwPolicy = validatePassword(accountPassword.trim(), { username: desiredUsername });
+        if (!pwPolicy.ok) {
+          setFormError(pwPolicy.message);
+          return;
+        }
       }
 
       const randomSecret = Math.random().toString(36).substring(2, 7).toUpperCase();
@@ -326,7 +333,7 @@ export const EmployeeManagement: React.FC<EmployeeManagementProps> = ({ currentU
 
       // Create linked user login account if checked
       if (createAccountWithEmp) {
-        const finalPass = accountPassword.trim() || '123456';
+        const finalPass = accountPassword.trim();
         const accResult = pdksStorage.createUserAccount({
           employeeId: newId,
           username: desiredUsername,
@@ -354,7 +361,7 @@ export const EmployeeManagement: React.FC<EmployeeManagementProps> = ({ currentU
     setEditingEmployee(null);
     setFormError(null);
     setAccountUsername('');
-    setAccountPassword('123456');
+    setAccountPassword(generateTempPassword());
     setCreateAccountWithEmp(true);
     setFormData({
       fullName: '',
@@ -548,7 +555,7 @@ export const EmployeeManagement: React.FC<EmployeeManagementProps> = ({ currentU
                   manager_id: '',
                 });
                 setAccountUsername('');
-                setAccountPassword('123456');
+                setAccountPassword(generateTempPassword());
                 setCreateAccountWithEmp(true);
                 setIsAddModalOpen(true);
               }}
@@ -2121,6 +2128,10 @@ export const EmployeeManagement: React.FC<EmployeeManagementProps> = ({ currentU
                           onChange={(e) => setAccountPassword(e.target.value)}
                           className="w-full px-2.5 py-1.5 text-xs font-mono border border-slate-300 rounded-lg bg-white"
                         />
+                        <div className="mt-1">
+                          <PasswordRuleList password={accountPassword} username={accountUsername} />
+                        </div>
+                        <span className="text-[10px] text-slate-400">Geçici şifre; personel ilk girişte değiştirir.</span>
                       </div>
                       <div className="col-span-2 text-[10px] text-emerald-700 bg-emerald-50 p-2 rounded border border-emerald-200">
                         Bu hesap <strong>Personel (Kısıtlı Yetki)</strong> olarak açılacaktır. Kullanıcı yalnızca kendi Giriş/Çıkış, Mola ve dijital QR kartına erişebilir.

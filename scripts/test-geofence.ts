@@ -12,6 +12,7 @@
  *   - kimlik doğrulamasız kritik uç noktalar 401 döner, şifreler istemciye gönderilmez
  */
 import { spawn } from 'node:child_process';
+import { validatePassword, generateTempPassword } from '../src/utils/passwordPolicy.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,6 +43,12 @@ async function main() {
   assert.equal(verifyGeofence({ enableGeofence: true, radiusMeters: 100 } as any, { ...OFFICE, accuracy: 5, timestamp: now }).reason, 'GEOFENCE_NOT_CONFIGURED');
   assert.equal(verifyGeofence({ ...cfg, enableGeofence: undefined }, null).reason, 'LOCATION_MISSING');
   ok('enableGeofence tanımsızsa varsayılan AÇIK; işyeri konumu yoksa reddedilir (sessiz varsayılan yok)');
+
+  for (let i = 0; i < 50; i++) assert.ok(validatePassword(generateTempPassword()).ok);
+  assert.equal(validatePassword('Abcdefg1').ok, true);
+  for (const bad of ['Abc1', 'abcdefgh', '12345678', '123456']) assert.equal(validatePassword(bad).ok, false, bad);
+  assert.equal(validatePassword('ahmet2024', { username: 'ahmet2024' }).ok, false);
+  ok('Şifre kuralları: en az 8 karakter, harf+rakam, kullanıcı adı/varsayılan değil; üretilen geçici şifreler kurallara uyuyor');
 
   // ---------- 2) Sunucuyu başlat ----------
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdks-test-'));
@@ -409,6 +416,11 @@ async function main() {
     assert.equal(chg.status, 200);
     assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: STAFF_PASS })).status, 401);
     assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'YeniSifre42' })).status, 200);
+    // Weak passwords are refused on every path (self-change via sync, reset, change-password)
+    await call('POST', '/api/db/sync', { updates: { accounts: [{ ...p3acc, password: 'zayif', passwordChangedAt: new Date(Date.now() + 500).toISOString() }] } }, p3tok);
+    assert.equal((await call('POST', '/api/auth/login', { username: 'personel3', password: 'zayif' })).status, 401);
+    assert.equal((await call('POST', '/api/auth/change-password', { currentPassword: 'YeniSifre42', newPassword: 'personel3' }, p3tok)).json.reason, 'WEAK_PASSWORD');
+    assert.equal((await call('POST', '/api/auth/change-password', { currentPassword: 'YeniSifre42', newPassword: '12345678' }, p3tok)).json.reason, 'WEAK_PASSWORD');
     const stored = JSON.parse(fs.readFileSync(path.join(dataDir, 'pdks-database.json'), 'utf8')).accounts.find((a: any) => a.id === p3acc.id).password;
     assert.ok(stored.startsWith('scrypt$') && !stored.includes('YeniSifre42'));
     // A client cannot plant a known hash
@@ -423,7 +435,7 @@ async function main() {
     assert.equal((await call('POST', '/api/auth/login', { username: 'admin', password: ADMIN_PASS })).status, 200);
     const empHijack = await call('POST', '/api/employees', { id: 'EMP-1001', fullName: 'X', currentPresence: 'inside' }, p3tok);
     assert.equal(empHijack.status, 403);
-    ok('Şifreler sunucuda scrypt hash olarak saklanıyor (eski düz metinler açılışta dönüştürüldü); hiçbir yanıtta şifre/hash yok; şifre değişikliği çalışıyor; eski/yerel şifre kopyası sync ile gerçek şifrenin üzerine yazamıyor');
+    ok('Şifreler sunucuda scrypt hash olarak saklanıyor (eski düz metinler açılışta dönüştürüldü); hiçbir yanıtta şifre/hash yok; şifre değişikliği çalışıyor; eski/yerel şifre kopyası sync ile gerçek şifrenin üzerine yazamıyor; zayıf şifre (kısa, kullanıcı adı, 12345678) hiçbir yoldan kabul edilmiyor');
     ok('Personel, POST /api/accounts ile yöneticinin şifresini/rolünü ya da POST /api/employees ile başkasının kaydını değiştiremiyor (403)');
 
     // ---------- 9c) İK şifre sıfırlama ----------
@@ -431,6 +443,8 @@ async function main() {
     const pers4 = accsForReset.find((a: any) => a.role === 'personel' && !['personel1', 'personel3'].includes(a.username));
     const otherHr = accsForReset.find((a: any) => a.username === 'admin');
     assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: '123' }, admin2)).status, 400);
+    assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'sadeceharf' }, admin2)).json.reason, 'WEAK_PASSWORD');
+    assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: '123456' }, admin2)).json.reason, 'WEAK_PASSWORD');
     assert.equal((await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'Sifirla99' }, admin2)).status, 200);
     const pers4Login = await call('POST', '/api/auth/login', { username: pers4.username, password: 'Sifirla99' });
     assert.equal(pers4Login.status, 200);
@@ -441,7 +455,7 @@ async function main() {
     const birim = accsForReset.find((a: any) => a.role === 'birim_amiri');
     const birimLogin = await call('POST', '/api/auth/login', { username: birim.username, password: STAFF_PASS }); const birimTok = birimLogin.json.token as string;
     const birimTry = await call('POST', `/api/accounts/${pers4.id}/reset-password`, { newPassword: 'ele-gecir' }, birimTok); assert.equal(birimTry.status, 403);
-    ok('İK yöneticisi personel şifresini sıfırlayabiliyor (en az 6 karakter); personel ve birim amiri başkasının şifresini sıfırlayamıyor');
+    ok('İK yöneticisi personel şifresini sıfırlayabiliyor (şifre kurallarına uygun olmalı); personel ve birim amiri başkasının şifresini sıfırlayamıyor');
 
     // ---------- 10) Kayıt saklama süresi ----------
     const emp2 = (await call('POST', '/api/auth/login', { username: 'personel1', password: STAFF_PASS })).json.token as string;

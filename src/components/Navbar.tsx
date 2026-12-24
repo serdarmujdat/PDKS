@@ -20,6 +20,7 @@ interface NavbarProps {
   onOpenWallQR?: () => void;
   onOpenLogoManager?: () => void;
   onOpenThemeSettings?: () => void;
+  onOpenChangePassword?: () => void;
   activeTheme?: ThemeId;
   companyLogo?: string;
   companyName?: string;
@@ -36,6 +37,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenWallQR,
   onOpenLogoManager,
   onOpenThemeSettings,
+  onOpenChangePassword,
   activeTheme,
   companyLogo: propCompanyLogo,
   companyName: propCompanyName,
@@ -570,6 +572,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                         </button>
                       )}
                     </div>
+
+                    {onOpenChangePassword && (
+                      <button
+                        onClick={() => {
+                          setIsRoleDropdownOpen(false);
+                          onOpenChangePassword();
+                        }}
+                        className="w-full mb-1.5 p-2 rounded-xl bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors border border-slate-200 dark:border-slate-700 cursor-pointer"
+                      >
+                        <Key className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                        <span>Şifremi Değiştir</span>
+                      </button>
+                    )}
 
                     {/* Quick Login with Different Username */}
                     <button
