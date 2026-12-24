@@ -5048,6 +5048,58 @@ if (isDev) {
   });
 }
 
+// ---------- Selfie retention (KVKK): delete selfies older than SELFIE_RETENTION_DAYS (default 90) ----------
+const SELFIE_RETENTION_DAYS = (() => {
+  const n = Number(process.env.SELFIE_RETENTION_DAYS);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 90;
+})();
+
+export function purgeExpiredSelfiesServer(nowMs: number = Date.now()): { deletedFiles: number; clearedRecords: number } {
+  const cutoff = nowMs - SELFIE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  let deletedFiles = 0;
+  let clearedRecords = 0;
+  const referenced = new Set<string>();
+  for (const r of dbState.records || []) {
+    if (!r.selfieUrl) continue;
+    const ts = Date.parse(r.timestamp);
+    const file = path.basename(r.selfieUrl);
+    if (Number.isFinite(ts) && ts < cutoff) {
+      try {
+        const fp = path.join(SELFIES_DIR, file);
+        if (fs.existsSync(fp)) { fs.unlinkSync(fp); deletedFiles++; }
+      } catch (e) { console.warn('[selfie-retention] silinemedi:', file, e); continue; }
+      delete (r as any).selfieUrl;
+      (r as any).selfieDeletedAt = new Date(nowMs).toISOString();
+      clearedRecords++;
+    } else {
+      referenced.add(file);
+    }
+  }
+  // Orphan files (no record) older than the cutoff
+  try {
+    if (fs.existsSync(SELFIES_DIR)) {
+      for (const f of fs.readdirSync(SELFIES_DIR)) {
+        if (referenced.has(f)) continue;
+        const fp = path.join(SELFIES_DIR, f);
+        try {
+          if (fs.statSync(fp).mtimeMs < cutoff) { fs.unlinkSync(fp); deletedFiles++; }
+        } catch {}
+      }
+    }
+  } catch {}
+  if (clearedRecords > 0) {
+    saveDatabase(dbState);
+    broadcastUpdate('selfie_retention', 'records');
+  }
+  if (deletedFiles || clearedRecords) {
+    console.log(`[selfie-retention] ${SELFIE_RETENTION_DAYS} günden eski ${deletedFiles} selfie silindi, ${clearedRecords} kayıt güncellendi.`);
+  }
+  return { deletedFiles, clearedRecords };
+}
+
+try { purgeExpiredSelfiesServer(); } catch (e) { console.warn('[selfie-retention]', e); }
+setInterval(() => { try { purgeExpiredSelfiesServer(); } catch (e) { console.warn('[selfie-retention]', e); } }, 6 * 60 * 60 * 1000).unref();
+
 // Start Server
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`PDKS Full-Stack Server listening on http://0.0.0.0:${PORT} (${isDev ? 'Development + Vite' : 'Production'})`);

@@ -371,6 +371,8 @@ export interface AttendanceRecord {
   serverVerified?: boolean;
   /** Mobil işlemde çekilen selfie (yetkili erişimli: /api/selfies/<dosya>) */
   selfieUrl?: string;
+  /** Saklama süresi dolduğu için selfie'nin silindiği zaman */
+  selfieDeletedAt?: string;
   // Device & Cross-Employee Security Tracking
   deviceId?: string;
   macAddress?: string;

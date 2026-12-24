@@ -605,6 +605,11 @@ export const AttendanceLogs: React.FC = () => {
                             📷 Selfie'yi görüntüle
                           </button>
                         )}
+                        {!r.selfieUrl && r.selfieDeletedAt && (
+                          <div className="mt-1 text-[10px] text-slate-400" title={`Silinme: ${r.selfieDeletedAt}`}>
+                            Selfie saklama süresi dolduğu için silindi
+                          </div>
+                        )}
                         <div className="text-[10px] text-slate-400">
                           {r.type === 'security_alert'
                             ? 'Sistem Hesap Girişi'

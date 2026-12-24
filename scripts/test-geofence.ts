@@ -44,7 +44,7 @@ async function main() {
 
   // ---------- 2) Sunucuyu başlat ----------
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdks-test-'));
-  const server = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+  const startServer = () => spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     env: {
       ...process.env,
       NODE_ENV: 'production',
@@ -57,10 +57,13 @@ async function main() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
-  server.stdout.on('data', (b) => (serverLog += b));
-  server.stderr.on('data', (b) => (serverLog += b));
-
-  try {
+  let server = startServer();
+  const attachLog = () => {
+    server.stdout!.on('data', (b) => (serverLog += b));
+    server.stderr!.on('data', (b) => (serverLog += b));
+  };
+  attachLog();
+  const waitUp = async () => {
     for (let i = 0; i < 100; i++) {
       try {
         const r = await fetch(`${BASE}/api/health`);
@@ -71,6 +74,10 @@ async function main() {
       await new Promise((r) => setTimeout(r, 200));
       if (i === 99) throw new Error('Sunucu başlamadı:\n' + serverLog);
     }
+  };
+
+  try {
+    await waitUp();
 
     const call = async (method: string, url: string, body?: unknown, token?: string) => {
       const res = await fetch(`${BASE}${url}`, {
@@ -306,6 +313,35 @@ async function main() {
     assert.ok(rejected.length >= cases.length);
     assert.equal((await call('GET', '/api/attendance/location-audit', undefined, emp)).status, 403);
     ok(`Reddedilen ${rejected.length} deneme konum denetim günlüğüne yazıldı (yalnızca İK görebilir)`);
+
+    // ---------- 9) Selfie saklama süresi (90 gün) ----------
+    const selfieFile = path.join(dataDir, 'selfies', path.basename(selfieUrl));
+    assert.ok(fs.existsSync(selfieFile));
+    const orphan = path.join(dataDir, 'selfies', 'REC-orphan.jpg');
+    fs.writeFileSync(orphan, fakeJpeg);
+    const old = new Date(Date.now() - 100 * 24 * 3600 * 1000);
+    fs.utimesSync(orphan, old, old);
+    const freshFile = path.join(dataDir, 'selfies', 'REC-fresh.jpg');
+    fs.writeFileSync(freshFile, fakeJpeg);
+    server.kill('SIGTERM');
+    await new Promise((r) => server.once('exit', r));
+    const dbFile = path.join(dataDir, 'pdks-database.json');
+    const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+    const target = db.records.find((r: any) => r.id === withSelfie.json.record.id);
+    target.timestamp = old.toISOString();
+    fs.writeFileSync(dbFile, JSON.stringify(db));
+    server = startServer();
+    attachLog();
+    await waitUp();
+    assert.ok(!fs.existsSync(selfieFile), '90 günlük selfie silinmedi');
+    assert.ok(!fs.existsSync(orphan), 'eski sahipsiz dosya silinmedi');
+    assert.ok(fs.existsSync(freshFile), 'yeni dosya yanlışlıkla silindi');
+    const admin2 = (await call('POST', '/api/auth/login', { username: 'admin', password: ADMIN_PASS })).json.token as string;
+    const aged = (await call('GET', '/api/records', undefined, admin2)).json.records.find((r: any) => r.id === withSelfie.json.record.id);
+    assert.ok(aged, 'kayıt silinmemeli');
+    assert.equal(aged.selfieUrl, undefined);
+    assert.ok(aged.selfieDeletedAt);
+    ok('90 günden eski selfie dosyası otomatik silindi; giriş/çıkış kaydı korunuyor, yeni selfie\'lere dokunulmuyor');
 
     console.log(`\nKonum & güvenlik testleri\n${results.join('\n')}\n\n${passed} test geçti.`);
   } finally {
