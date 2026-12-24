@@ -1291,6 +1291,7 @@ function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>)
   };
   delete (snap as any).locationAuditLog;
   delete (snap as any).kvkkAcks;
+  delete (snap as any).retentionSettings;
   if (!actor.isSuperAdmin && !actor.perms.isFullAdmin && !actor.perms.canManageDevices) {
     snap.kioskLockPassword = '';
   }
@@ -2657,8 +2658,102 @@ app.get('/api/kvkk/acks', (req: Request, res: Response) => {
   if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {
     return res.status(403).json({ success: false, message: 'Yetkisiz.' });
   }
-  return res.json({ success: true, version: KVKK_NOTICE_VERSION, data: (dbState as any).kvkkAcks || [] });
+  const acks: any[] = (dbState as any).kvkkAcks || [];
+  const current = acks.filter((a) => a.version === KVKK_NOTICE_VERSION);
+  const accounts = (dbState.accounts || [])
+    .filter((a: any) => a.isActive !== false && !a.isArchived)
+    .map((a: any) => {
+      const ack = current.find((x) => x.accountId === a.id);
+      return {
+        accountId: a.id,
+        username: a.username,
+        name: a.name,
+        title: a.title,
+        department: a.department || null,
+        role: a.role,
+        acknowledgedAt: ack?.at || null,
+        ip: ack?.ip || null,
+      };
+    });
+  return res.json({ success: true, version: KVKK_NOTICE_VERSION, accounts, data: acks });
 });
+
+// ---------- Giriş/çıkış kayıtları saklama süresi (yönetici ayarı; varsayılan kapalı) ----------
+const MIN_RECORD_RETENTION_DAYS = 365;
+function getRecordRetentionDaysServer(): number {
+  const n = Number((dbState as any).retentionSettings?.recordRetentionDays);
+  return Number.isFinite(n) && n >= MIN_RECORD_RETENTION_DAYS ? Math.floor(n) : 0;
+}
+app.get('/api/kvkk/retention', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {
+    return res.status(403).json({ success: false, message: 'Yetkisiz.' });
+  }
+  return res.json({
+    success: true,
+    recordRetentionDays: getRecordRetentionDaysServer(),
+    minRecordRetentionDays: MIN_RECORD_RETENTION_DAYS,
+    selfieRetentionDays: SELFIE_RETENTION_DAYS,
+    lastPurge: (dbState as any).retentionSettings?.lastPurge || null,
+  });
+});
+app.post('/api/kvkk/retention', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.account?.role === 'ik_yoneticisi')) {
+    return res.status(403).json({ success: false, message: 'Bu ayarı yalnızca süper yönetici veya İK yöneticisi değiştirebilir.' });
+  }
+  const raw = Number(req.body?.recordRetentionDays);
+  if (!Number.isFinite(raw) || (raw !== 0 && raw < MIN_RECORD_RETENTION_DAYS) || raw > 36500) {
+    return res.status(400).json({
+      success: false,
+      message: `Saklama süresi 0 (kapalı) ya da en az ${MIN_RECORD_RETENTION_DAYS} gün olmalıdır.`,
+    });
+  }
+  (dbState as any).retentionSettings = {
+    ...((dbState as any).retentionSettings || {}),
+    recordRetentionDays: Math.floor(raw),
+    updatedAt: new Date().toISOString(),
+    updatedBy: actor.actorName,
+  };
+  saveDatabase(dbState);
+  const purged = purgeExpiredRecordsServer();
+  return res.json({ success: true, recordRetentionDays: getRecordRetentionDaysServer(), purged });
+});
+
+function purgeExpiredRecordsServer(nowMs: number = Date.now()): { deletedRecords: number; deletedAudit: number } {
+  const days = getRecordRetentionDaysServer();
+  if (!days) return { deletedRecords: 0, deletedAudit: 0 };
+  const cutoff = nowMs - days * 24 * 60 * 60 * 1000;
+  const isOld = (iso?: string) => {
+    const t = Date.parse(String(iso || ''));
+    return Number.isFinite(t) && t < cutoff;
+  };
+  const before = (dbState.records || []).length;
+  dbState.records = (dbState.records || []).filter((r: any) => {
+    if (!isOld(r.timestamp)) return true;
+    if (r.selfieUrl) {
+      try {
+        const fp = path.join(SELFIES_DIR, path.basename(r.selfieUrl));
+        if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      } catch {}
+    }
+    return false;
+  });
+  const deletedRecords = before - dbState.records.length;
+  const auditBefore = (dbState.locationAuditLog || []).length;
+  dbState.locationAuditLog = (dbState.locationAuditLog || []).filter((e: any) => !isOld(e.timestamp));
+  const deletedAudit = auditBefore - dbState.locationAuditLog.length;
+  if (deletedRecords || deletedAudit) {
+    (dbState as any).retentionSettings = {
+      ...((dbState as any).retentionSettings || {}),
+      lastPurge: { at: new Date(nowMs).toISOString(), deletedRecords, deletedAudit },
+    };
+    saveDatabase(dbState);
+    broadcastUpdate('record_retention', 'records');
+    console.log(`[record-retention] ${days} günden eski ${deletedRecords} kayıt ve ${deletedAudit} denetim girdisi silindi.`);
+  }
+  return { deletedRecords, deletedAudit };
+}
 
 app.get('/api/attendance/location-audit', (req: Request, res: Response) => {
   const actor = resolveActorServer(req);
@@ -5136,8 +5231,8 @@ export function purgeExpiredSelfiesServer(nowMs: number = Date.now()): { deleted
   return { deletedFiles, clearedRecords };
 }
 
-try { purgeExpiredSelfiesServer(); } catch (e) { console.warn('[selfie-retention]', e); }
-setInterval(() => { try { purgeExpiredSelfiesServer(); } catch (e) { console.warn('[selfie-retention]', e); } }, 6 * 60 * 60 * 1000).unref();
+try { purgeExpiredSelfiesServer(); purgeExpiredRecordsServer(); } catch (e) { console.warn('[retention]', e); }
+setInterval(() => { try { purgeExpiredSelfiesServer(); purgeExpiredRecordsServer(); } catch (e) { console.warn('[retention]', e); } }, 6 * 60 * 60 * 1000).unref();
 
 // Start Server
 app.listen(PORT, '0.0.0.0', () => {

@@ -320,8 +320,12 @@ async function main() {
     assert.equal((await call('POST', '/api/kvkk/ack', {}, emp)).status, 200);
     assert.equal((await call('GET', '/api/kvkk/status', undefined, emp)).json.acknowledged, true);
     assert.equal((await call('GET', '/api/kvkk/acks', undefined, emp)).status, 403);
-    const acks = (await call('GET', '/api/kvkk/acks', undefined, admin)).json.data;
-    assert.equal(acks.filter((x: any) => x.username === 'personel1').length, 1);
+    const ackRes = (await call('GET', '/api/kvkk/acks', undefined, admin)).json;
+    assert.equal(ackRes.data.filter((x: any) => x.username === 'personel1').length, 1);
+    const p1 = ackRes.accounts.find((x: any) => x.username === 'personel1');
+    const p3 = ackRes.accounts.find((x: any) => x.username === 'personel3');
+    assert.ok(p1.acknowledgedAt && !p3.acknowledgedAt);
+    assert.ok(!('password' in p1));
     const empSnap2 = (await call('GET', '/api/db/sync', undefined, emp)).json;
     assert.ok(!JSON.stringify(empSnap2).includes('kvkkAcks'));
     ok('KVKK aydınlatma onayı sunucuda bir kez kaydediliyor; listeyi yalnızca yönetici görüyor');
@@ -341,6 +345,9 @@ async function main() {
     const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
     const target = db.records.find((r: any) => r.id === withSelfie.json.record.id);
     target.timestamp = old.toISOString();
+    const veryOld = { ...db.records.find((r: any) => r.id !== target.id), id: 'REC-VERY-OLD', selfieUrl: undefined };
+    veryOld.timestamp = new Date(Date.now() - 400 * 24 * 3600 * 1000).toISOString();
+    db.records.push(veryOld);
     fs.writeFileSync(dbFile, JSON.stringify(db));
     server = startServer();
     attachLog();
@@ -353,7 +360,21 @@ async function main() {
     assert.ok(aged, 'kayıt silinmemeli');
     assert.equal(aged.selfieUrl, undefined);
     assert.ok(aged.selfieDeletedAt);
+    assert.ok((await call('GET', '/api/records', undefined, admin2)).json.records.some((r: any) => r.id === 'REC-VERY-OLD'), 'saklama kapalıyken kayıt silinmemeli');
     ok('90 günden eski selfie dosyası otomatik silindi; giriş/çıkış kaydı korunuyor, yeni selfie\'lere dokunulmuyor');
+
+    // ---------- 10) Kayıt saklama süresi ----------
+    const emp2 = (await call('POST', '/api/auth/login', { username: 'personel1', password: '123456' })).json.token as string;
+    assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, emp2)).status, 403);
+    assert.equal((await call('POST', '/api/kvkk/retention', { recordRetentionDays: 30 }, admin2)).status, 400);
+    const setRet = await call('POST', '/api/kvkk/retention', { recordRetentionDays: 365 }, admin2);
+    assert.equal(setRet.status, 200, JSON.stringify(setRet.json));
+    assert.ok(setRet.json.purged.deletedRecords >= 1);
+    const recsNow = (await call('GET', '/api/records', undefined, admin2)).json.records;
+    assert.ok(!recsNow.some((r: any) => r.id === 'REC-VERY-OLD'), '400 günlük kayıt silinmeli');
+    assert.ok(recsNow.some((r: any) => r.id === withSelfie.json.record.id), '100 günlük kayıt kalmalı');
+    assert.equal((await call('GET', '/api/kvkk/retention', undefined, admin2)).json.recordRetentionDays, 365);
+    ok('Kayıt saklama süresi: varsayılan kapalı; 365 gün ayarlanınca daha eski kayıtlar silindi, yenileri kaldı; personel değiştiremez, 365 günden kısa süre reddedilir');
 
     console.log(`\nKonum & güvenlik testleri\n${results.join('\n')}\n\n${passed} test geçti.`);
   } finally {
