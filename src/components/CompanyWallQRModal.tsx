@@ -531,6 +531,45 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                 </button>
               </div>
 
+              {/* Selfie verification */}
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Smartphone className="w-4 h-4 text-rose-600" />
+                    <span className="text-xs font-bold text-slate-900">Selfie Doğrulaması (zorunlu)</span>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.requireSelfie)}
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        try {
+                          const saved = await pdksStorage.saveCompanyWallQR({ ...config, requireSelfie: checked }, activeUser);
+                          setConfig(saved);
+                          setSavedNotice(
+                            checked
+                              ? '✅ Selfie zorunlu: personel her giriş/çıkışta ön kamerayla fotoğraf çekecek.'
+                              : 'ℹ️ Selfie doğrulaması kapatıldı.'
+                          );
+                          setTimeout(() => setSavedNotice(null), 5000);
+                        } catch (err: any) {
+                          setLocationNotice(`⚠️ Kaydedilemedi: ${err?.message || 'Bilinmeyen hata'}`);
+                          setTimeout(() => setLocationNotice(null), 6000);
+                        }
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-rose-600"></div>
+                  </label>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Mobil giriş/çıkışta ön kameradan anlık fotoğraf istenir (galeriden yüklenemez). Fotoğraf kayda
+                  eklenir; "Kayıtlar" ekranında profil fotoğrafıyla karşılaştırabilirsiniz. Personele KVKK
+                  aydınlatma metni vermeyi unutmayın.
+                </p>
+              </div>
+
               {/* Geolocation & Geofence Section */}
               <div className="pt-3 border-t border-slate-200 space-y-3">
                 <div className="flex items-center justify-between">

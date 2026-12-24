@@ -369,6 +369,8 @@ export interface AttendanceRecord {
   locationAccuracyMeters?: number;
   /** true: kayıt sunucu tarafından (konum/kimlik doğrulamasıyla) oluşturuldu */
   serverVerified?: boolean;
+  /** Mobil işlemde çekilen selfie (yetkili erişimli: /api/selfies/<dosya>) */
+  selfieUrl?: string;
   // Device & Cross-Employee Security Tracking
   deviceId?: string;
   macAddress?: string;
@@ -451,11 +453,15 @@ export interface CompanyWallQRConfig {
   enableRotatingQR?: boolean;
   /** Yalnızca sunucuda tutulur; istemciye asla gönderilmez */
   rotatingSecret?: string;
+  /** true: mobil giriş/çıkışta ön kameradan anlık selfie zorunlu */
+  requireSelfie?: boolean;
 }
 
 export interface MobileScanResult {
   success: boolean;
   message: string;
+  /** Sunucunun red kodu (ör. SELFIE_REQUIRED, OUTSIDE_RADIUS) */
+  reason?: string;
   action: ActionType;
   previousPresence: PresenceStatus;
   newPresence: PresenceStatus;

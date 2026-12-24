@@ -3426,6 +3426,7 @@ export const pdksStorage = {
       radiusMeters: Math.max(10, Math.min(5000, Number(config.radiusMeters) || 250)),
       enableGeofence: config.enableGeofence !== false,
       enableRotatingQR: Boolean(config.enableRotatingQR),
+      requireSelfie: Boolean(config.requireSelfie),
     };
     let res: Response;
     try {
@@ -3492,6 +3493,7 @@ export const pdksStorage = {
     scanMode: MobileScanMode;
     scannedToken: string;
     location?: { latitude: number; longitude: number; accuracy?: number; timestamp?: number } | null;
+    selfie?: string;
   }): Promise<MobileScanResult> {
     const now = new Date();
     const fallback = (message: string, extra: Partial<MobileScanResult> = {}): MobileScanResult => {
@@ -3518,6 +3520,7 @@ export const pdksStorage = {
           scanMode: params.scanMode,
           wallToken: params.scannedToken,
           location: params.location || undefined,
+          selfie: params.selfie,
           deviceId: device.deviceId,
           macAddress: device.macAddress,
           deviceName: device.deviceName,
@@ -3529,6 +3532,7 @@ export const pdksStorage = {
       window.dispatchEvent(new CustomEvent('pdks-data-synced'));
       if (!res.ok || !json?.success) {
         return fallback(json?.message || 'İşlem sunucu tarafından reddedildi.', {
+          reason: json?.reason,
           geofencePassed: json?.geofencePassed,
           distanceMeters: json?.distanceMeters,
           allowedRadiusMeters: json?.allowedRadiusMeters,

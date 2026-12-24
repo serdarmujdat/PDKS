@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Download, Search, Plus, ArrowDownRight, ArrowUpRight, Coffee, ShieldAlert, Smartphone, X, Trash2 } from 'lucide-react';
 import { AttendanceRecord, Employee, ActionType } from '../types/pdks';
 import { pdksStorage, getTodayString } from '../services/storage';
+import { AuthImage } from './AuthImage';
 
 export const AttendanceLogs: React.FC = () => {
   const activeUser = pdksStorage.getActiveUser();
@@ -21,6 +22,7 @@ export const AttendanceLogs: React.FC = () => {
 
   // Manual record modal
   const [isManualModalOpen, setIsManualModalOpen] = useState(false);
+  const [selfieRecord, setSelfieRecord] = useState<AttendanceRecord | null>(null);
   const [manualForm, setManualForm] = useState({
     employeeId: '',
     date: getTodayString(),
@@ -175,6 +177,50 @@ export const AttendanceLogs: React.FC = () => {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 space-y-6">
+      {selfieRecord && selfieRecord.selfieUrl && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/70 flex items-center justify-center p-4"
+          onClick={() => setSelfieRecord(null)}
+        >
+          <div className="bg-white rounded-2xl p-4 w-full max-w-lg" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <div className="font-bold text-slate-900 text-sm">{selfieRecord.employeeName}</div>
+                <div className="text-[11px] text-slate-500">
+                  {selfieRecord.date} {selfieRecord.timeStr} · {selfieRecord.terminal}
+                  {typeof selfieRecord.distanceMeters === 'number' ? ` · merkeze ${selfieRecord.distanceMeters} m` : ''}
+                </div>
+              </div>
+              <button onClick={() => setSelfieRecord(null)} className="p-1 text-slate-500" aria-label="Kapat">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="text-[10px] font-semibold text-slate-500 mb-1">İşlem anındaki selfie</div>
+                <AuthImage src={selfieRecord.selfieUrl} alt="Selfie" className="w-full aspect-square object-cover rounded-xl" />
+              </div>
+              <div>
+                <div className="text-[10px] font-semibold text-slate-500 mb-1">Kayıtlı profil fotoğrafı</div>
+                {employees.find((e) => e.id === selfieRecord.employeeId)?.avatar ? (
+                  <img
+                    src={employees.find((e) => e.id === selfieRecord.employeeId)!.avatar}
+                    alt="Profil"
+                    className="w-full aspect-square object-cover rounded-xl"
+                  />
+                ) : (
+                  <div className="w-full aspect-square rounded-xl bg-slate-100 flex items-center justify-center text-xs text-slate-400">
+                    Profil fotoğrafı yok
+                  </div>
+                )}
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500 mt-3">
+              İki fotoğraf aynı kişiye ait değilse kaydı inceleyin (başkası yerine okutma şüphesi).
+            </p>
+          </div>
+        </div>
+      )}
       {/* Page Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-200">
         <div>
@@ -432,6 +478,11 @@ export const AttendanceLogs: React.FC = () => {
                       {r.terminal || 'Kiosk'}
                       {r.macAddress ? ` · MAC: ${r.macAddress}` : ''}
                     </span>
+                    {r.selfieUrl && (
+                      <button type="button" onClick={() => setSelfieRecord(r)} className="font-semibold text-rose-700">
+                        📷 Selfie
+                      </button>
+                    )}
                     <span className="truncate max-w-[240px]">{r.note || '-'}</span>
                   </div>
                 </div>
@@ -545,6 +596,15 @@ export const AttendanceLogs: React.FC = () => {
 
                       <td className="py-3 px-4">
                         <div className="text-slate-800 font-medium">{r.terminal || 'Kiosk'}</div>
+                        {r.selfieUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setSelfieRecord(r)}
+                            className="mt-1 inline-flex items-center gap-1 text-[10px] font-semibold text-rose-700 hover:underline"
+                          >
+                            📷 Selfie'yi görüntüle
+                          </button>
+                        )}
                         <div className="text-[10px] text-slate-400">
                           {r.type === 'security_alert'
                             ? 'Sistem Hesap Girişi'

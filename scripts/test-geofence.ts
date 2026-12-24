@@ -261,6 +261,45 @@ async function main() {
     assert.equal(liveFar.status, 403);
     ok('Canlı QR uzağa iletilse bile (WhatsApp vb.) konum kontrolü reddediyor');
 
+    // ---------- 7c) Selfie doğrulaması ----------
+    await call('POST', '/api/company/wall-qr', { enableRotatingQR: false, requireSelfie: true }, admin);
+    const fakeJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(4000, 7), Buffer.from([0xff, 0xd9])]);
+    const selfie = `data:image/jpeg;base64,${fakeJpeg.toString('base64')}`;
+    const noSelfie = await punch(inside());
+    assert.equal(noSelfie.status, 400);
+    assert.equal(noSelfie.json.reason, 'SELFIE_REQUIRED');
+    const badSelfie = await punch(inside(), { selfie: 'data:image/jpeg;base64,' + Buffer.from('<script>x</script>'.repeat(200)).toString('base64') });
+    assert.equal(badSelfie.json.reason, 'SELFIE_INVALID');
+    const hugeSelfie = await punch(inside(), {
+      selfie: `data:image/jpeg;base64,${Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(600 * 1024)]).toString('base64')}`,
+    });
+    assert.equal(hugeSelfie.json.reason, 'SELFIE_INVALID');
+    ok('Selfie zorunluyken selfie\'siz, sahte içerikli (JPEG olmayan) ve çok büyük fotoğraflar reddediliyor');
+
+    const farWithSelfie = await punch({ ...far, accuracy: 10, timestamp: fresh() }, { selfie });
+    assert.equal(farWithSelfie.status, 403);
+    const withSelfie = await punch(inside(), { selfie });
+    assert.equal(withSelfie.status, 200, JSON.stringify(withSelfie.json));
+    const selfieUrl = withSelfie.json.record.selfieUrl as string;
+    assert.match(selfieUrl, /^\/api\/selfies\/[A-Za-z0-9_-]+\.jpg$/);
+    ok('Selfie + yarıçap içi konum KABUL EDİLDİ; selfie tek başına konum kontrolünü aşmıyor');
+
+    const other = (await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).json.token as string;
+    const getImg = async (token?: string) =>
+      (await fetch(`${BASE}${selfieUrl}`, { headers: token ? { 'X-PDKS-Session-Token': token } : {} })).status;
+    assert.equal(await getImg(), 401);
+    assert.equal(await getImg(other), 403);
+    assert.equal(await getImg(emp), 200);
+    assert.equal(await getImg(admin), 200);
+    assert.equal((await fetch(`${BASE}/api/selfies/..%2F..%2Fpdks-database.json`, { headers: { 'X-PDKS-Session-Token': admin } })).status, 400);
+    ok('Selfie\'yi yalnızca personelin kendisi ve yetkili yönetici görebiliyor (kimliksiz 401, başka personel 403, path traversal 400)');
+
+    const forgeSelfie = await call('POST', '/api/db/sync', { updates: { records: [{ ...withSelfie.json.record, selfieUrl: '/api/selfies/x.jpg' }] } }, admin);
+    assert.equal(forgeSelfie.status, 200);
+    const recAfter = (await call('GET', '/api/records', undefined, admin)).json.records.find((r: any) => r.id === withSelfie.json.record.id);
+    assert.equal(recAfter.selfieUrl, selfieUrl);
+    ok('Kayda bağlı selfie sync ile değiştirilemiyor');
+
     // ---------- 8) Log ----------
     const audit = await call('GET', '/api/attendance/location-audit', undefined, admin);
     const rejected = audit.json.data.filter((e: any) => e.outcome === 'rejected');

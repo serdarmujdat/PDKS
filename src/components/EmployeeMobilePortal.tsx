@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import jsQR from 'jsqr';
+import { SelfieCapture } from './SelfieCapture';
 import { optimizeAvatarImageFile } from '../utils/imageOptimizer';
 import {
   Smartphone,
@@ -343,14 +344,11 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
   }, []);
 
   // Process the scanned QR code through the State Machine
-  const handleProcessScannedCode = useCallback(
-    (scannedText: string) => {
-      if (scanLockRef.current) return;
-      if (!currentEmp) return;
+  const [pendingSelfieScan, setPendingSelfieScan] = useState<string | null>(null);
 
-      // 3-second debounce lock to prevent duplicate read
-      scanLockRef.current = true;
-
+  // Location + (optional) selfie + server submission. Caller must hold scanLockRef.
+  const runPunch = useCallback(
+    (scannedText: string, selfie?: string) => {
       // Server-authoritative punch: the server verifies identity, wall QR token and GPS location.
       const executeScanWithCoords = async (
         locationCoords?: { latitude: number; longitude: number; accuracy?: number; timestamp?: number }
@@ -359,6 +357,7 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
           scanMode,
           scannedToken: scannedText,
           location: locationCoords || null,
+          selfie,
         });
 
         if (result.success) {
@@ -380,6 +379,10 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
             setScanSuccessResult(null);
             scanLockRef.current = false;
           }, 3500);
+        } else if (result.reason === 'SELFIE_REQUIRED' && !selfie) {
+          // Settings changed on the server (selfie now required) before this phone synced: ask for a selfie and retry
+          stopCamera();
+          setPendingSelfieScan(scannedText);
         } else {
           playErrorBuzzer();
           setErrorMessage(result.message);
@@ -401,29 +404,54 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
       }
 
       if (navigator.geolocation) {
-        // Always request a FRESH fix (maximumAge: 0); cached positions are rejected by the server anyway.
+        // Freshness is enforced on the SERVER via the fix timestamp (max 2 min). A fix up to 30 s old is
+        // accepted here so indoor phones don't time out; on failure retry once without high accuracy.
+        const onFix = (pos: GeolocationPosition) => {
+          const freshCoords = {
+            latitude: pos.coords.latitude,
+            longitude: pos.coords.longitude,
+            accuracy: pos.coords.accuracy,
+            timestamp: pos.timestamp,
+          };
+          setUserLocation(freshCoords);
+          void executeScanWithCoords(freshCoords);
+        };
         navigator.geolocation.getCurrentPosition(
-          (pos) => {
-            const freshCoords = {
-              latitude: pos.coords.latitude,
-              longitude: pos.coords.longitude,
-              accuracy: pos.coords.accuracy,
-              timestamp: pos.timestamp,
-            };
-            setUserLocation(freshCoords);
-            void executeScanWithCoords(freshCoords);
-          },
+          onFix,
           () => {
-            // No location => the server rejects and logs the attempt
-            void executeScanWithCoords(undefined);
+            navigator.geolocation.getCurrentPosition(
+              onFix,
+              // No location => the server rejects and logs the attempt
+              () => void executeScanWithCoords(undefined),
+              { timeout: 10000, enableHighAccuracy: false, maximumAge: 30000 }
+            );
           },
-          { timeout: 10000, enableHighAccuracy: true, maximumAge: 0 }
+          { timeout: 15000, enableHighAccuracy: true, maximumAge: 30000 }
         );
       } else {
         void executeScanWithCoords(undefined);
       }
     },
-    [currentEmp, scanMode, stopCamera]
+    [scanMode, stopCamera]
+  );
+
+  const handleProcessScannedCode = useCallback(
+    (scannedText: string) => {
+      if (scanLockRef.current) return;
+      if (!currentEmp) return;
+
+      // debounce lock to prevent duplicate read (released after the result is shown)
+      scanLockRef.current = true;
+
+      if (pdksStorage.getCompanyWallQR().requireSelfie) {
+        // Release the rear (QR) camera before opening the front camera for the selfie
+        stopCamera();
+        setPendingSelfieScan(scannedText);
+        return;
+      }
+      runPunch(scannedText);
+    },
+    [currentEmp, runPunch, stopCamera]
   );
 
   // Attach stream to video whenever element is in DOM or stream updates
@@ -1490,6 +1518,20 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
       </div>
 
       {/* CAMERA SCANNER WINDOW (Anında Açılan Viewfinder, Çift Motorlu Barkod Okuyucu ve Yedek Seçenekler) */}
+      {pendingSelfieScan && (
+        <SelfieCapture
+          onCancel={() => {
+            setPendingSelfieScan(null);
+            scanLockRef.current = false;
+          }}
+          onConfirm={(dataUrl) => {
+            const scanned = pendingSelfieScan;
+            setPendingSelfieScan(null);
+            runPunch(scanned, dataUrl);
+          }}
+        />
+      )}
+
       {isScannerOpen && (
         <div className="bg-slate-950 rounded-2xl p-3.5 border-2 border-indigo-500 shadow-2xl space-y-3 animate-fade-in text-white">
           <div className="flex items-center justify-between text-xs px-1">
