@@ -627,10 +627,51 @@ const stripAccountPasswordsReplacer = function (_key: string, value: any) {
   }
   return value;
 };
-app.use((_req: Request, res: Response, next: NextFunction) => {
+// Personal data of OTHER people (TC no, personal QR token, phone, e-mail, device bindings) only goes to
+// HR-level viewers; everyone else gets it for themselves only. Applied to every JSON response.
+const EMPLOYEE_PRIVATE_FIELDS = [
+  'tcNo', 'qrToken', 'phone', 'email', 'pendingAvatar',
+  'registeredDeviceId', 'registeredMacAddress', 'registeredDeviceFingerprint', 'registeredDeviceName', 'registeredDeviceAt',
+  'lastLoginDeviceId', 'lastLoginMacAddress', 'lastLoginDeviceName', 'lastLoginAt',
+];
+const ACCOUNT_PRIVATE_FIELDS = [
+  'registeredDeviceId', 'registeredMacAddress', 'registeredDeviceFingerprint', 'registeredDeviceName',
+  'lastLoginDeviceId', 'lastLoginMacAddress', 'lastLoginDeviceName', 'passwordResetBy',
+];
+function canSeeOthersPersonalDataServer(actor: ReturnType<typeof resolveActorServer>): boolean {
+  if (!actor.isAuthenticated) return false;
+  return Boolean(
+    actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canEdit || actor.perms.canCreate || actor.perms.canManagePermissions
+  );
+}
+app.use((req: Request, res: Response, next: NextFunction) => {
   res.json = function (body?: any) {
     if (!res.get('Content-Type')) res.type('application/json');
-    return res.send(JSON.stringify(body, stripAccountPasswordsReplacer));
+    let actor: ReturnType<typeof resolveActorServer> | null = null;
+    try {
+      actor = resolveActorServer(req);
+    } catch {
+      actor = null;
+    }
+    const fullView = actor ? canSeeOthersPersonalDataServer(actor) : false;
+    const ownEmpId = actor?.account?.employeeId;
+    const ownAccId = actor?.account?.id;
+    const replacer = function (key: string, value: any) {
+      const v = stripAccountPasswordsReplacer(key, value);
+      if (fullView || !v || typeof v !== 'object' || Array.isArray(v)) return v;
+      if ('fullName' in v && ('qrToken' in v || 'tcNo' in v) && v.id !== ownEmpId) {
+        const copy: any = { ...v };
+        for (const f of EMPLOYEE_PRIVATE_FIELDS) delete copy[f];
+        return copy;
+      }
+      if ('username' in v && 'role' in v && v.id !== ownAccId) {
+        const copy: any = { ...v };
+        for (const f of ACCOUNT_PRIVATE_FIELDS) delete copy[f];
+        return copy;
+      }
+      return v;
+    };
+    return res.send(JSON.stringify(body, replacer));
   } as any;
   next();
 });
@@ -1352,6 +1393,34 @@ app.get('/api/events', (_req: Request, res: Response) => {
 });
 
 // 2. Full or Incremental Database Synchronization
+/**
+ * For a unit manager (birim_amiri) without HR-level rights: the employee ids of their team
+ * (assignedEmployeeIds, employees whose manager_id is this account, and themself). null = no restriction.
+ */
+function getSupervisorTeamIdsServer(actor: ReturnType<typeof resolveActorServer>): Set<string> | null {
+  if (!actor.isAuthenticated || actor.isSuperAdmin || canSeeOthersPersonalDataServer(actor)) return null;
+  const acc = actor.account;
+  if (!acc || acc.role !== 'birim_amiri') return null;
+  const ids = new Set<string>();
+  if (acc.employeeId) ids.add(acc.employeeId);
+  for (const id of acc.assignedEmployeeIds || []) ids.add(id);
+  for (const e of dbState.employees || []) if (e.manager_id && e.manager_id === acc.id) ids.add(e.id);
+  for (const sa of (dbState as any).supervisorAssignments || []) {
+    if (sa && (sa.supervisorId === acc.id || (acc.employeeId && sa.supervisorId === acc.employeeId)) && Array.isArray(sa.assignedEmployeeIds)) {
+      for (const id of sa.assignedEmployeeIds) ids.add(id);
+    }
+  }
+  return ids;
+}
+/** Can this actor approve/reject a request (leave, overtime) of this employee? */
+function canDecideForEmployeeServer(actor: ReturnType<typeof resolveActorServer>, employeeId: string): boolean {
+  if (!actor.isAuthenticated) return false;
+  if (actor.isSuperAdmin || actor.perms.isFullAdmin) return true;
+  if (!actor.perms.canApprove) return false;
+  const team = getSupervisorTeamIdsServer(actor);
+  return team ? team.has(employeeId) : true;
+}
+
 function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>): Partial<PDKSDatabase> {
   const full = getPublicDatabaseSnapshot(dbState);
   if (!actor.isAuthenticated) {
@@ -1381,6 +1450,15 @@ function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>)
   delete (snap as any).retentionSettings;
   if (!actor.isSuperAdmin && !actor.perms.isFullAdmin && !actor.perms.canManageDevices) {
     snap.kioskLockPassword = '';
+  }
+  const teamIds = getSupervisorTeamIdsServer(actor);
+  if (!isPlainEmployee && teamIds) {
+    // Unit managers (birim amiri) only receive their own team's attendance / leave / overtime data.
+    snap.records = snap.records.filter((r) => teamIds.has(r.employeeId));
+    snap.leaves = (snap.leaves || []).filter((l: any) => teamIds.has(l.employeeId));
+    snap.overtime = (snap.overtime || []).filter((o: any) => teamIds.has(o.employeeId));
+    snap.deviceApprovals = (snap.deviceApprovals || []).filter((d) => teamIds.has(d.employeeId));
+    snap.notifications = (snap.notifications || []).filter((n) => !n.employeeId || teamIds.has(n.employeeId));
   }
   if (isPlainEmployee) {
     // IDOR: a plain employee only receives their own attendance / leave / overtime / device data.
@@ -1804,8 +1882,9 @@ app.post('/api/db/sync', (req: Request, res: Response) => {
             for (const n of filterVisibleItems(value as PDKSNotification[])) {
               if (!n || !n.id) continue;
               const cur = byId.get(n.id);
-              if (cur) cur.read = Boolean(n.read) || cur.read;
-              else if (!n.employeeId || n.employeeId === ownEmpId) dbState.notifications.unshift(n);
+              if (cur) {
+                if (cur.employeeId && cur.employeeId === ownEmpId) cur.read = Boolean(n.read) || cur.read;
+              } else if (n.employeeId && n.employeeId === ownEmpId) dbState.notifications.unshift(n);
             }
           }
           break;
@@ -3493,6 +3572,9 @@ app.post('/api/leaves/:id/approve', (req: Request, res: Response) => {
   const { id } = req.params;
   const leave = dbState.leaves.find((l) => l.id === id);
   if (!leave) return res.status(404).json({ success: false, message: 'İzin bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), leave.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu izin talebini onaylama yetkiniz yok.' });
+  }
   if (leave.status === 'cancelled') {
     return res.status(400).json({ success: false, message: 'İptal edilmiş izin talebi onaylanamaz.' });
   }
@@ -3532,6 +3614,9 @@ app.post('/api/leaves/:id/reject', (req: Request, res: Response) => {
   const { id } = req.params;
   const leave = dbState.leaves.find((l) => l.id === id);
   if (!leave) return res.status(404).json({ success: false, message: 'İzin bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), leave.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu izin talebini reddetme yetkiniz yok.' });
+  }
   if (leave.status === 'cancelled') {
     return res.status(400).json({ success: false, message: 'İptal edilmiş izin talebi reddedilemez.' });
   }
@@ -3741,6 +3826,9 @@ app.post('/api/overtime/:id/approve', (req: Request, res: Response) => {
   const { id } = req.params;
   const ot = dbState.overtime.find((o) => o.id === id);
   if (!ot) return res.status(404).json({ success: false, message: 'Mesai kaydı bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), ot.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu mesai talebi için yetkiniz yok.' });
+  }
 
   ot.status = 'approved';
   ot.approvedAt = new Date().toISOString();
@@ -3754,6 +3842,9 @@ app.post('/api/overtime/:id/reject', (req: Request, res: Response) => {
   const { id } = req.params;
   const ot = dbState.overtime.find((o) => o.id === id);
   if (!ot) return res.status(404).json({ success: false, message: 'Mesai kaydı bulunamadı.' });
+  if (!canDecideForEmployeeServer(resolveActorServer(req), ot.employeeId)) {
+    return res.status(403).json({ success: false, message: 'Bu mesai talebi için yetkiniz yok.' });
+  }
 
   ot.status = 'rejected';
   broadcastUpdate(`Overtime rejected for ${ot.employeeName}`, 'overtime');
@@ -3773,6 +3864,16 @@ app.get('/api/notifications', (req: Request, res: Response) => {
 app.post('/api/notifications', (req: Request, res: Response) => {
   const notif: PDKSNotification = req.body;
   if (!notif) return res.status(400).json({ success: false });
+  const notifActor = resolveActorServer(req);
+  const canBroadcast =
+    notifActor.isSuperAdmin ||
+    Boolean(notifActor.perms.isFullAdmin || notifActor.perms.canManageSettings || notifActor.perms.canEdit);
+  if (!canBroadcast) {
+    // Staff may only create notifications about themselves (never global / for someone else)
+    if (!notif.employeeId || notif.employeeId !== notifActor.account?.employeeId) {
+      return res.status(403).json({ success: false, message: 'Yalnızca kendinizle ilgili bildirim oluşturabilirsiniz.' });
+    }
+  }
   if (isHiddenSuperAdminItem(notif)) {
     return res.json({ success: true, notifications: filterVisibleItems(dbState.notifications) });
   }
@@ -3782,8 +3883,13 @@ app.post('/api/notifications', (req: Request, res: Response) => {
   return res.json({ success: true, notification: notif, notifications: filterVisibleItems(dbState.notifications) });
 });
 
-app.post('/api/notifications/mark-all-read', (_req: Request, res: Response) => {
-  dbState.notifications.forEach((n) => (n.read = true));
+app.post('/api/notifications/mark-all-read', (req: Request, res: Response) => {
+  const markActor = resolveActorServer(req);
+  const markAll = markActor.isSuperAdmin || Boolean(markActor.perms.isFullAdmin || markActor.perms.canClearLogs || markActor.perms.canManageSettings);
+  const own = markActor.account?.employeeId;
+  dbState.notifications.forEach((n) => {
+    if (markAll || (own && n.employeeId === own)) n.read = true;
+  });
   broadcastUpdate('Marked all notifications as read', 'notifications');
   return res.json({ success: true, notifications: filterVisibleItems(dbState.notifications) });
 });
