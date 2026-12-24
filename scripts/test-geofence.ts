@@ -59,7 +59,6 @@ async function main() {
       PORT: String(PORT),
       PDKS_DATA_DIR: dataDir,
       ADMIN_DEFAULT_PASSWORD: ADMIN_PASS,
-      VITE_ADMIN_DEFAULT_PASSWORD: ADMIN_PASS,
       SUPER_ADMIN_SESSION_SECRET: 'test-secret',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
