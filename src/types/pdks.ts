@@ -447,6 +447,10 @@ export interface CompanyWallQRConfig {
   latitude: number;
   longitude: number;
   radiusMeters: number;
+  /** true: duvarda ekranda gösterilen, 30 sn'de bir değişen QR zorunlu */
+  enableRotatingQR?: boolean;
+  /** Yalnızca sunucuda tutulur; istemciye asla gönderilmez */
+  rotatingSecret?: string;
 }
 
 export interface MobileScanResult {

@@ -6981,27 +6981,28 @@ export const pdksStorage = {
         : [];
     localStorage.setItem(STORAGE_KEYS.RECORDS, JSON.stringify(nextRecords));
 
-    const saToken = getSuperAdminToken();
-    if (this.isSuperAdmin(active) && saToken && typeof fetch === 'function') {
-      try {
-        const res = await fetch('/api/super-admin/clear-logs', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Super-Admin-Token': saToken,
-          },
-          body: JSON.stringify({ mode, recordId }),
-        });
-        const json = await res.json().catch(() => null);
-        if (res.ok && json?.version) {
-          localDbVersion = json.version;
-          try { localStorage.setItem('pdks_db_version_v1', String(localDbVersion)); } catch {}
-        }
-      } catch {
-        pushToServer('records', nextRecords);
+    // Server-side deletion only (bulk sync never deletes attendance records)
+    try {
+      const res =
+        mode === 'single' && recordId
+          ? await fetch(`/api/records/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+          : await fetch('/api/super-admin/clear-logs', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ mode, recordId }),
+            });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        await syncWithServer(true);
+        return { success: false, message: json?.message || 'Log silme işlemi sunucu tarafından reddedildi.' };
       }
-    } else {
-      pushToServer('records', nextRecords);
+      if (json?.version) {
+        localDbVersion = json.version;
+        try { localStorage.setItem('pdks_db_version_v1', String(localDbVersion)); } catch {}
+      }
+    } catch {
+      await syncWithServer(true);
+      return { success: false, message: 'Sunucuya ulaşılamadı; loglar silinmedi.' };
     }
 
     window.dispatchEvent(new CustomEvent('pdks-data-synced'));

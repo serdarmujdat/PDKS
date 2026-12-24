@@ -18,6 +18,7 @@ import {
 import { CompanyWallQRConfig } from '../types/pdks';
 import { pdksStorage, PDKS_SYSTEM_API_KEY, DEFAULT_COMPANY_NAME } from '../services/storage';
 import { generateQRDataURL } from '../utils/qr';
+import { RotatingWallQRDisplay } from './RotatingWallQRDisplay';
 
 interface CompanyWallQRModalProps {
   isOpen: boolean;
@@ -36,6 +37,7 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
   const [locationNotice, setLocationNotice] = useState<string | null>(null);
   const [isGettingLocation, setIsGettingLocation] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [showLiveDisplay, setShowLiveDisplay] = useState(false);
   const posterRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -245,6 +247,10 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
   }, [isOpen, onClose]);
 
   if (!isOpen || !canManageWallQR) return null;
+
+  if (showLiveDisplay) {
+    return <RotatingWallQRDisplay onClose={() => setShowLiveDisplay(false)} companyName={config.companyName} />;
+  }
 
   return (
     <div
@@ -504,6 +510,50 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                 <p className="text-[10px] text-slate-500 mt-1">
                   Güvenlik Anahtarı: <code className="bg-slate-100 px-1 py-0.5 rounded text-indigo-700 font-mono">•••••••••••• (Gizli)</code>
                 </p>
+              </div>
+
+              {/* Rotating (dynamic) QR Section */}
+              <div className="pt-3 border-t border-slate-200 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <RefreshCw className="w-4 h-4 text-indigo-600" />
+                    <span className="text-xs font-bold text-slate-900">Dönen QR (30 sn'de bir değişir)</span>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.enableRotatingQR)}
+                      onChange={(e) => {
+                        const nextConfig: CompanyWallQRConfig = { ...config, enableRotatingQR: e.target.checked };
+                        try {
+                          const saved = pdksStorage.saveCompanyWallQR(nextConfig, activeUser);
+                          setConfig(saved);
+                          setSavedNotice(
+                            e.target.checked
+                              ? '✅ Dönen QR açıldı. Basılı QR artık geçersiz; duvardaki ekranda canlı QR gösterin.'
+                              : 'ℹ️ Dönen QR kapatıldı. Basılı sabit QR yeniden geçerli.'
+                          );
+                          setTimeout(() => setSavedNotice(null), 5000);
+                        } catch {
+                          setConfig(nextConfig);
+                        }
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-9 h-5 bg-slate-200 peer-focus:outline-hidden rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-indigo-600"></div>
+                  </label>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Duvara bir ekran/tablet koyun ve canlı QR'ı gösterin. Fotoğrafı çekilen veya paylaşılan kod
+                  en fazla ~1 dakika içinde geçersiz olur. Açıkken basılı QR kabul edilmez.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setShowLiveDisplay(true)}
+                  className="w-full text-xs font-semibold py-2 rounded-lg bg-indigo-600 text-white hover:bg-indigo-700"
+                >
+                  Canlı QR Ekranını Aç (tam ekran)
+                </button>
               </div>
 
               {/* Geolocation & Geofence Section */}

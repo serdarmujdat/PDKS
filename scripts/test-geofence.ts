@@ -226,6 +226,41 @@ async function main() {
     assert.equal(out.json.action, 'check_out');
     ok('Durum makinesi sunucuda: ikinci okutma → check_out');
 
+    // ---------- 7b) Dönen QR ----------
+    assert.equal((await call('GET', '/api/company/wall-qr/live', undefined, emp)).status, 403);
+    const rotOn = await call('POST', '/api/company/wall-qr', { enableRotatingQR: true }, admin);
+    assert.equal(rotOn.status, 200);
+    assert.equal(rotOn.json.data.rotatingSecret, undefined);
+    const snapAfterRot = (await call('GET', '/api/db/sync?version=0', undefined, admin)).json.data;
+    assert.equal(snapAfterRot.companyWallQR.rotatingSecret, undefined);
+    ok('Dönen QR açıldı; gizli anahtar hiçbir yanıtta istemciye gönderilmiyor, personel canlı kodu çekemiyor');
+
+    const inside = () => ({ ...near, accuracy: 15, timestamp: fresh() });
+    const staticTry = await punch(inside());
+    assert.equal(staticTry.status, 400);
+    assert.equal(staticTry.json.reason, 'ROTATING_QR_REQUIRED');
+    ok('Dönen QR açıkken basılı/sabit QR (fotoğrafı çekilmiş) reddediliyor → ROTATING_QR_REQUIRED');
+
+    const live = await call('GET', '/api/company/wall-qr/live', undefined, admin);
+    assert.equal(live.json.rotating, true);
+    const m = String(live.json.payload).match(/:T:(\d+):([A-Za-z0-9_-]+)$/)!;
+    const win = Number(m[1]);
+    const oldPayload = String(live.json.payload).replace(`:T:${win}:`, `:T:${win - 5}:`);
+    const expired = await call('POST', '/api/attendance/mobile-punch', { wallToken: oldPayload, location: inside() }, emp);
+    assert.equal(expired.status, 400);
+    assert.equal(expired.json.reason, 'INVALID_WALL_QR');
+    const forgedCode = String(live.json.payload).replace(/:[A-Za-z0-9_-]+$/, ':AAAAAAAAAAAAAAAA');
+    const forged = await call('POST', '/api/attendance/mobile-punch', { wallToken: forgedCode, location: inside() }, emp);
+    assert.equal(forged.status, 400);
+    ok('Eski pencereden kopyalanmış ya da uydurulmuş dönen kod reddediliyor');
+
+    const liveOk = await call('POST', '/api/attendance/mobile-punch', { wallToken: live.json.payload, scanMode: 'normal', location: inside() }, emp);
+    assert.equal(liveOk.status, 200, JSON.stringify(liveOk.json));
+    ok(`Ekrandaki canlı QR + yarıçap içi konum KABUL EDİLDİ (${liveOk.json.action})`);
+    const liveFar = await call('POST', '/api/attendance/mobile-punch', { wallToken: live.json.payload, location: { ...far, accuracy: 10, timestamp: fresh() } }, emp);
+    assert.equal(liveFar.status, 403);
+    ok('Canlı QR uzağa iletilse bile (WhatsApp vb.) konum kontrolü reddediyor');
+
     // ---------- 8) Log ----------
     const audit = await call('GET', '/api/attendance/location-audit', undefined, admin);
     const rejected = audit.json.data.filter((e: any) => e.outcome === 'rejected');

@@ -12,6 +12,7 @@ import {
 } from './src/db/defaultData.ts';
 import type { PDKSDatabase } from './src/db/defaultData.ts';
 import { isGeofenceConfigured, verifyGeofence } from './src/utils/geofence.ts';
+import { buildRotatingPayload, parseRotatingPart, verifyRotatingCode } from './src/utils/rotatingQR.ts';
 import type { GeofenceResult } from './src/utils/geofence.ts';
 import type {
   ActionType,
@@ -602,7 +603,7 @@ function getPublicDatabaseSnapshot(db: PDKSDatabase): PDKSDatabase {
       companyName: canonicalCompanyName,
     },
     companyWallQR: db.companyWallQR
-      ? { ...db.companyWallQR, companyName: canonicalCompanyName }
+      ? ({ ...publicWallQRServer(db.companyWallQR), companyName: canonicalCompanyName } as CompanyWallQRConfig)
       : db.companyWallQR,
     employees: filterVisibleItems(db.employees),
     records: filterVisibleItems(db.records),
@@ -642,6 +643,11 @@ const API_POLICIES: Array<{ method: string; pattern: RegExp; policy: ApiPolicy }
   { method: 'POST', pattern: /^\/api\/reset-to-demo$/, policy: (a) => a.isSuperAdmin },
   { method: 'POST', pattern: /^\/api\/db\/restore-snapshot$/, policy: isAdminActor },
   { method: 'POST', pattern: /^\/api\/company\/wall-qr(\/rotate)?$/, policy: hasPerm('canManageSettings') },
+  {
+    method: 'GET',
+    pattern: /^\/api\/company\/wall-qr\/live$/,
+    policy: (a) => hasPerm('canManageSettings')(a) || hasPerm('canManageDevices')(a) || isKioskOperatorServer(a),
+  },
   { method: 'POST', pattern: /^\/api\/company\/logo$/, policy: hasPerm('canManageSettings') },
   { method: 'POST', pattern: /^\/api\/kiosk\/lock-password$/, policy: hasPerm('canManageDevices') },
   { method: 'GET', pattern: /^\/api\/kiosk\/lock-password$/, policy: (a) => isKioskOperatorServer(a) },
@@ -649,7 +655,11 @@ const API_POLICIES: Array<{ method: string; pattern: RegExp; policy: ApiPolicy }
   { method: 'POST', pattern: /^\/api\/supervisor-assignments$/, policy: hasPerm('canManagePermissions') },
   { method: 'GET', pattern: /^\/api\/accounts$/, policy: hasPerm('canManagePermissions') },
   { method: 'POST', pattern: /^\/api\/records$/, policy: hasPerm('canCreate') },
-  { method: 'DELETE', pattern: /^\/api\/records\/[^/]+$/, policy: hasPerm('canDelete') },
+  {
+    method: 'DELETE',
+    pattern: /^\/api\/records\/[^/]+$/,
+    policy: (a) => hasPerm('canDelete')(a) || hasPerm('canClearLogs')(a),
+  },
   { method: 'PUT', pattern: /^\/api\/shifts$/, policy: hasPerm('canManageShifts') },
   { method: 'DELETE', pattern: /^\/api\/shifts\/[^/]+$/, policy: hasPerm('canManageShifts') },
   { method: 'POST', pattern: /^\/api\/employees\/[^/]+\/photo-(approve|reject)$/, policy: hasPerm('canApprove') },
@@ -1397,7 +1407,6 @@ const SYNC_PROTECTED_EMPLOYEE_FIELDS: Array<keyof Employee> = [
   'registeredDeviceName',
   'registeredDeviceAt',
 ];
-const RECENT_RECORD_PROTECTION_MS = 10 * 60 * 1000;
 
 function upsertOwnItemsServer<T extends { id: string; employeeId?: string }>(
   current: T[],
@@ -1432,19 +1441,17 @@ function mergeRecordsFromSyncServer(incoming: unknown, actor: ApiActor): Attenda
   const admin = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin);
   const canCreate = admin || Boolean(actor.perms.canCreate);
   const canEdit = admin || Boolean(actor.perms.canEdit);
-  const canDelete = admin || Boolean(actor.perms.canDelete || actor.perms.canClearLogs);
   const incomingById = new Map<string, AttendanceRecord>();
   for (const r of filterVisibleItems(incoming as AttendanceRecord[])) {
     if (r && r.id) incomingById.set(r.id, r);
   }
-  const nowMs = Date.now();
   const result: AttendanceRecord[] = [];
   for (const cur of current) {
     const inc = incomingById.get(cur.id);
     incomingById.delete(cur.id);
     if (!inc) {
-      const isRecent = nowMs - Date.parse(cur.timestamp || '') < RECENT_RECORD_PROTECTION_MS;
-      if (canDelete && !isRecent) continue; // deleted by an authorized user
+      // Bulk sync never deletes attendance records (a stale/partial client list would wipe history).
+      // Deletion only via DELETE /api/records/:id or /api/super-admin/clear-logs.
       result.push(cur);
       continue;
     }
@@ -1528,6 +1535,11 @@ function normalizeWallQRConfigServer(cfg: any): CompanyWallQRConfig {
   base.longitude = Number.isFinite(lon) && lon >= -180 && lon <= 180 ? lon : (undefined as any);
   const rad = Number(cfg?.radiusMeters);
   base.radiusMeters = Number.isFinite(rad) && rad > 0 ? Math.max(10, Math.min(5000, Math.round(rad))) : 250;
+  base.enableRotatingQR = cfg?.enableRotatingQR === true;
+  base.rotatingSecret =
+    typeof cfg?.rotatingSecret === 'string' && cfg.rotatingSecret.length >= 32
+      ? cfg.rotatingSecret
+      : crypto.randomBytes(32).toString('hex');
   return base;
 }
 
@@ -1539,7 +1551,13 @@ function buildWallQRPayloadServer(cfg: CompanyWallQRConfig): string {
 function sanitizeWallQRFromSyncServer(data: any): CompanyWallQRConfig {
   const currentCompanyName =
     dbState.systemSettings?.companyName || dbState.companyName || dbState.companyWallQR?.companyName || DEFAULT_COMPANY_NAME;
-  return normalizeWallQRConfigServer({ ...dbState.companyWallQR, ...data, companyName: currentCompanyName });
+  return normalizeWallQRConfigServer({
+    ...dbState.companyWallQR,
+    ...data,
+    token: dbState.companyWallQR?.token,
+    rotatingSecret: dbState.companyWallQR?.rotatingSecret,
+    companyName: currentCompanyName,
+  });
 }
 
 app.post('/api/db/sync', (req: Request, res: Response) => {
@@ -1853,6 +1871,7 @@ app.post('/api/db/restore-snapshot', (req: Request, res: Response) => {
       dbState.companyWallQR = normalizeWallQRConfigServer({
         ...dbState.companyWallQR,
         ...snapshot.companyWallQR,
+        rotatingSecret: dbState.companyWallQR?.rotatingSecret,
         companyName: incomingCompanyName || dbState.companyName,
       });
     } else if (incomingCompanyName && dbState.companyWallQR) {
@@ -2054,6 +2073,34 @@ function extractWallTokenServer(raw: unknown): string {
   return (m ? m[1] : text).trim();
 }
 
+type WallQRCheck = 'OK' | 'INVALID_WALL_QR' | 'ROTATING_QR_REQUIRED' | 'ROTATING_QR_EXPIRED';
+
+function checkWallQRServer(raw: unknown): WallQRCheck {
+  const rot = parseRotatingPart(String(raw || ''));
+  if (!isWallTokenValidServer(rot.base)) return 'INVALID_WALL_QR';
+  const cfg = dbState.companyWallQR;
+  if (!cfg?.enableRotatingQR) return 'OK';
+  const r = verifyRotatingCode(String(cfg.rotatingSecret || ''), rot.window, rot.code);
+  if (r === 'OK') return 'OK';
+  if (r === 'MISSING') return 'ROTATING_QR_REQUIRED';
+  if (r === 'EXPIRED') return 'ROTATING_QR_EXPIRED';
+  return 'INVALID_WALL_QR';
+}
+
+const WALL_QR_MESSAGES: Record<Exclude<WallQRCheck, 'OK'>, string> = {
+  INVALID_WALL_QR: 'Geçersiz şirket QR kodu. Lütfen duvardaki güncel QR kodunu okutun.',
+  ROTATING_QR_REQUIRED:
+    'Bu işyerinde dönen QR zorunlu. Basılı/kopyalanmış QR kabul edilmez; duvardaki ekranda görünen canlı QR kodunu okutun.',
+  ROTATING_QR_EXPIRED: 'QR kodunun süresi doldu. Ekrandaki yeni QR kodunu okutun.',
+};
+
+/** Public view of the wall QR config: never exposes the rotating secret. */
+function publicWallQRServer(cfg: CompanyWallQRConfig | undefined): CompanyWallQRConfig | undefined {
+  if (!cfg) return cfg;
+  const { rotatingSecret: _s, ...rest } = cfg;
+  return rest as CompanyWallQRConfig;
+}
+
 function isWallTokenValidServer(raw: unknown): boolean {
   const expected = String(dbState.companyWallQR?.token || '').trim();
   const provided = extractWallTokenServer(raw);
@@ -2110,20 +2157,17 @@ function handleAttendanceScan(req: Request, res: Response, forceMobile = false) 
     }
     emp = dbState.employees.find((e) => e.id === ownEmployeeId);
     terminal = 'Mobil Tarayıcı (Sabit Duvar QR)';
-    if (!isWallTokenValidServer(body.wallToken ?? body.scannedToken)) {
+    const wallCheck = checkWallQRServer(body.wallToken ?? body.scannedToken);
+    if (wallCheck !== 'OK') {
       appendLocationAuditServer({
         employeeId: ownEmployeeId,
         employeeName: emp?.fullName,
         outcome: 'rejected',
-        reason: 'INVALID_WALL_QR',
+        reason: wallCheck,
         method,
         ip,
       });
-      return res.status(400).json({
-        success: false,
-        reason: 'INVALID_WALL_QR',
-        message: 'Geçersiz veya süresi dolmuş şirket QR kodu. Lütfen duvardaki güncel QR kodunu okutun.',
-      });
+      return res.status(400).json({ success: false, reason: wallCheck, message: WALL_QR_MESSAGES[wallCheck] });
     }
     geoResult = verifyGeofence(dbState.companyWallQR, body.location);
   } else if (method === 'kiosk_camera') {
@@ -3408,10 +3452,20 @@ app.get('/api/company/wall-qr', (_req: Request, res: Response) => {
   res.json({
     success: true,
     data: {
-      ...dbState.companyWallQR,
+      ...publicWallQRServer(dbState.companyWallQR),
       companyName: canonicalCompanyName,
     },
   });
+});
+
+// Live rotating wall QR payload for the wall display screen (changes every 30 s)
+app.get('/api/company/wall-qr/live', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  const cfg = dbState.companyWallQR;
+  if (!cfg?.enableRotatingQR) {
+    return res.json({ success: true, rotating: false, payload: buildWallQRPayloadServer(cfg) });
+  }
+  return res.json({ success: true, rotating: true, ...buildRotatingPayload(cfg.token, String(cfg.rotatingSecret)) });
 });
 
 app.post('/api/company/wall-qr', (req: Request, res: Response) => {
@@ -3421,8 +3475,11 @@ app.post('/api/company/wall-qr', (req: Request, res: Response) => {
     const next = normalizeWallQRConfigServer({
       ...dbState.companyWallQR,
       ...body,
-      // token/qrPayload are managed only by the rotate endpoint
+      // token/qrPayload/secret are managed only by the server
       token: dbState.companyWallQR.token,
+      rotatingSecret: dbState.companyWallQR.rotatingSecret,
+      enableRotatingQR:
+        typeof body.enableRotatingQR === 'boolean' ? body.enableRotatingQR : dbState.companyWallQR.enableRotatingQR,
       companyName: preservedCompanyName,
       latitude: body.latitude !== undefined ? body.latitude : dbState.companyWallQR.latitude,
       longitude: body.longitude !== undefined ? body.longitude : dbState.companyWallQR.longitude,
@@ -3438,7 +3495,7 @@ app.post('/api/company/wall-qr', (req: Request, res: Response) => {
     next.qrPayload = buildWallQRPayloadServer(next);
     dbState.companyWallQR = next;
     broadcastUpdate('Company Wall QR updated', 'companyWallQR');
-    return res.json({ success: true, message: 'Şirket Duvar QR ayarları güncellendi.', data: dbState.companyWallQR, version: dbState.version });
+    return res.json({ success: true, message: 'Şirket Duvar QR ayarları güncellendi.', data: publicWallQRServer(dbState.companyWallQR), version: dbState.version });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err?.message || 'Güncelleme hatası' });
   }
@@ -3522,7 +3579,7 @@ app.post('/api/company/name', (req: Request, res: Response) => {
     success: true,
     companyName: cleanCompany,
     settings: nextSettings,
-    data: dbState.companyWallQR,
+    data: publicWallQRServer(dbState.companyWallQR),
     version: dbState.version,
     message: 'Şirket adı merkezi veritabanına kalıcı olarak kaydedildi',
   });
@@ -3530,13 +3587,13 @@ app.post('/api/company/name', (req: Request, res: Response) => {
 
 app.post('/api/company/wall-qr/rotate', (_req: Request, res: Response) => {
   const token = `HQ-${crypto.randomBytes(12).toString('hex').toUpperCase()}`;
-  dbState.companyWallQR = normalizeWallQRConfigServer(dbState.companyWallQR);
+  dbState.companyWallQR = normalizeWallQRConfigServer({ ...dbState.companyWallQR, rotatingSecret: undefined });
   dbState.companyWallQR.token = token;
   dbState.companyWallQR.qrPayload = buildWallQRPayloadServer(dbState.companyWallQR);
   dbState.companyWallQR.lastRotatedAt = new Date().toISOString();
 
   broadcastUpdate('Company Wall QR rotated', 'companyWallQR');
-  return res.json({ success: true, message: 'Yeni duvar QR tokenı üretildi.', data: dbState.companyWallQR, version: dbState.version });
+  return res.json({ success: true, message: 'Yeni duvar QR tokenı üretildi.', data: publicWallQRServer(dbState.companyWallQR), version: dbState.version });
 });
 
 // 11. Company Logo
@@ -4781,7 +4838,7 @@ app.post('/api/super-admin/company-name', (req: Request, res: Response) => {
     success: true,
     companyName: cleanName,
     settings: nextSettings,
-    data: dbState.companyWallQR,
+    data: publicWallQRServer(dbState.companyWallQR),
     version: dbState.version,
     message: 'Şirket adı merkezi veritabanına kalıcı olarak kaydedildi',
   });
