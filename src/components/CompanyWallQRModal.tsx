@@ -19,6 +19,13 @@ import { CompanyWallQRConfig } from '../types/pdks';
 import { pdksStorage, PDKS_SYSTEM_API_KEY, DEFAULT_COMPANY_NAME } from '../services/storage';
 import { generateQRDataURL } from '../utils/qr';
 import { RotatingWallQRDisplay } from './RotatingWallQRDisplay';
+import { GeofenceMapPicker } from './GeofenceMapPicker';
+
+/** QR content shown/printed: always the server-issued payload (coordinates are never trusted from a QR). */
+function wallQRPayloadOf(cfg: CompanyWallQRConfig): string {
+  if (cfg.qrPayload && cfg.qrPayload.startsWith('PDKS:WALL:')) return cfg.qrPayload;
+  return `PDKS:WALL:${(cfg.token || PDKS_SYSTEM_API_KEY).trim()}:GEO:${cfg.enableGeofence ? 1 : 0}`;
+}
 
 interface CompanyWallQRModalProps {
   isOpen: boolean;
@@ -43,9 +50,7 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
   useEffect(() => {
     if (!isOpen) return;
     const current = pdksStorage.getCompanyWallQR(activeUser);
-    const isGeo = Boolean(current.enableGeofence);
-    const tokenVal = (current.token || PDKS_SYSTEM_API_KEY).trim();
-    const portable = `PDKS:WALL:${tokenVal}:GEO:${isGeo ? 1 : 0}:${current.latitude || 41.0082}:${current.longitude || 28.9784}:${current.radiusMeters || 250}`;
+    const portable = wallQRPayloadOf(current);
     const initialConfig = { ...current, qrPayload: portable };
     setConfig(initialConfig);
     generateQRDataURL(portable, { width: 360, margin: 1 }).then((url) => {
@@ -66,41 +71,34 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
     };
   }, []);
 
-  const handleRotateToken = () => {
+  const handleRotateToken = async () => {
     if (window.confirm('Şirket sabit QR güvenlik tokenını yenilemek istediğinize emin misiniz? Eski duvardaki çıktılar geçersiz olacaktır.')) {
       try {
-        const updated = pdksStorage.rotateCompanyWallQR(activeUser);
-        const isGeo = Boolean(updated.enableGeofence);
-        const tokenVal = updated.token.trim();
-        const portablePayload = `PDKS:WALL:${tokenVal}:GEO:${isGeo ? 1 : 0}:${updated.latitude}:${updated.longitude}:${updated.radiusMeters}`;
-        const payloadToSave: CompanyWallQRConfig = {
-          ...updated,
-          qrPayload: portablePayload,
-        };
-        const finalSaved = pdksStorage.saveCompanyWallQR(payloadToSave, activeUser);
+        const finalSaved = await pdksStorage.rotateCompanyWallQR(activeUser);
         setConfig(finalSaved);
-        generateQRDataURL(finalSaved.qrPayload, { width: 360, margin: 1 }).then((url) => {
+        generateQRDataURL(wallQRPayloadOf(finalSaved), { width: 360, margin: 1 }).then((url) => {
           setQrUrl(url);
         });
-        setSavedNotice('✅ Güvenlik tokenı yenilendi! Yeni duvar posterini yazdırmayı unutmayın.');
+        setSavedNotice('✅ Güvenlik tokenı sunucuda yenilendi! Yeni duvar posterini yazdırmayı unutmayın.');
         setTimeout(() => setSavedNotice(null), 3500);
-        window.dispatchEvent(new CustomEvent('pdks-wall-qr-updated', { detail: finalSaved }));
       } catch (err: any) {
         setLocationNotice(`⚠️ Token yenilenemedi: ${err?.message || 'Yetki hatası'}`);
-        setTimeout(() => setLocationNotice(null), 4000);
+        setTimeout(() => setLocationNotice(null), 6000);
       }
     }
   };
 
-  const handleSaveSettings = (e?: React.FormEvent | React.MouseEvent) => {
+  const handleSaveSettings = async (e?: React.FormEvent | React.MouseEvent) => {
     if (e && e.preventDefault) {
       e.preventDefault();
     }
     setIsSaving(true);
     setLocationNotice(null);
     try {
-      const rawLat = config.latitude !== undefined && config.latitude !== null ? Number(config.latitude) : NaN;
-      const rawLon = config.longitude !== undefined && config.longitude !== null ? Number(config.longitude) : NaN;
+      const toCoord = (v: unknown) =>
+        v === undefined || v === null || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v);
+      const rawLat = toCoord(config.latitude);
+      const rawLon = toCoord(config.longitude);
       const rawRadius = Number(config.radiusMeters) || 250;
 
       const isGeo = Boolean(config.enableGeofence);
@@ -113,15 +111,8 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
       const validLat = coordsValid ? rawLat : (undefined as unknown as number);
       const validLon = coordsValid ? rawLon : (undefined as unknown as number);
       const validRadius = Math.max(10, Math.min(5000, rawRadius));
-      const tokenVal = (config.token || PDKS_SYSTEM_API_KEY).trim();
-
-      // Embed workplace center and radius directly into portable QR payload
-      const portablePayload = `PDKS:WALL:${tokenVal}:GEO:${isGeo ? 1 : 0}:${validLat}:${validLon}:${validRadius}`;
-
       const payloadToSave: CompanyWallQRConfig = {
         ...config,
-        token: tokenVal,
-        qrPayload: portablePayload,
         companyName: (pdksStorage.getCompanyName() || config.companyName || DEFAULT_COMPANY_NAME).trim(),
         branchName: (config.branchName || 'İşyeri').trim(),
         installationLocation: (config.installationLocation || 'Ana Giriş Turnikesi').trim(),
@@ -131,9 +122,9 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
         enableGeofence: isGeo,
       };
 
-      const updated = pdksStorage.saveCompanyWallQR(payloadToSave, activeUser);
+      const updated = await pdksStorage.saveCompanyWallQR(payloadToSave, activeUser);
       setConfig(updated);
-      generateQRDataURL(updated.qrPayload, { width: 360, margin: 1 }).then((url) => {
+      generateQRDataURL(wallQRPayloadOf(updated), { width: 360, margin: 1 }).then((url) => {
         setQrUrl(url);
       });
       const successText = '✅ Şirket duvar QR ve GPS İşyeri Merkezi ayarları kaydedildi ve tüm cihazlara uygulandı!';
@@ -141,7 +132,6 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
       setLocationNotice(successText);
       setTimeout(() => setSavedNotice(null), 5000);
 
-      window.dispatchEvent(new CustomEvent('pdks-wall-qr-updated', { detail: updated }));
       window.dispatchEvent(new CustomEvent('pdks-notification'));
     } catch (err: any) {
       console.error('Failed to save wall QR:', err);
@@ -170,19 +160,12 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
     const applyCoords = (latitude: number, longitude: number, accuracy?: number) => {
       const lat = Number(latitude.toFixed(6));
       const lon = Number(longitude.toFixed(6));
-      const isGeo = true;
-      const rad = Number(config.radiusMeters) || 250;
-      const tokenVal = (config.token || PDKS_SYSTEM_API_KEY).trim();
-      const portable = `PDKS:WALL:${tokenVal}:GEO:${isGeo ? 1 : 0}:${lat}:${lon}:${rad}`;
-
       setConfig((prev) => ({
         ...prev,
         latitude: lat,
         longitude: lon,
         enableGeofence: true,
-        qrPayload: portable,
       }));
-      generateQRDataURL(portable, { width: 360, margin: 1 }).then((url) => setQrUrl(url));
       setIsGettingLocation(false);
       const accText = accuracy ? ` (±${Math.round(accuracy)}m hassasiyet)` : '';
       setLocationNotice(`✅ Cihazınızın GPS konumu alındı: Enlem ${lat}, Boylam ${lon}${accText}. Ayarları kalıcı yapmak için aşağıdaki "Ayarları Kaydet ve QR Kodu Güncelle" butonuna basınız.`);
@@ -472,29 +455,19 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                   </label>
                   <button
                     type="button"
-                    onClick={() => {
-                      const apiToken = PDKS_SYSTEM_API_KEY;
-                      const isGeo = Boolean(config.enableGeofence);
-                      const portable = `PDKS:WALL:${apiToken}:GEO:${isGeo ? 1 : 0}:${config.latitude || 41.0082}:${config.longitude || 28.9784}:${config.radiusMeters || 250}`;
-                      setConfig({ ...config, token: apiToken, qrPayload: portable });
-                      generateQRDataURL(portable, { width: 360, margin: 1 }).then((url) => setQrUrl(url));
-                    }}
+                    onClick={handleRotateToken}
                     className="text-[10px] text-indigo-600 font-bold hover:underline cursor-pointer"
                   >
-                    Sistem API Tokenını Yükle
+                    Yeni Token Üret
                   </button>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <input
                     type="password"
                     value={config.token}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const isGeo = Boolean(config.enableGeofence);
-                      const portable = `PDKS:WALL:${val.trim()}:GEO:${isGeo ? 1 : 0}:${config.latitude || 41.0082}:${config.longitude || 28.9784}:${config.radiusMeters || 250}`;
-                      setConfig({ ...config, token: val, qrPayload: portable });
-                      generateQRDataURL(portable, { width: 360, margin: 1 }).then((url) => setQrUrl(url));
-                    }}
+                    readOnly
+                    title="Token yalnızca sunucuda üretilir"
+
                     className="flex-1 font-mono px-3 py-2 text-xs border border-slate-200 rounded-lg bg-slate-50 focus:ring-2 focus:ring-indigo-500"
                     required
                   />
@@ -523,19 +496,21 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                     <input
                       type="checkbox"
                       checked={Boolean(config.enableRotatingQR)}
-                      onChange={(e) => {
-                        const nextConfig: CompanyWallQRConfig = { ...config, enableRotatingQR: e.target.checked };
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        const nextConfig: CompanyWallQRConfig = { ...config, enableRotatingQR: checked };
                         try {
-                          const saved = pdksStorage.saveCompanyWallQR(nextConfig, activeUser);
+                          const saved = await pdksStorage.saveCompanyWallQR(nextConfig, activeUser);
                           setConfig(saved);
                           setSavedNotice(
-                            e.target.checked
+                            checked
                               ? '✅ Dönen QR açıldı. Basılı QR artık geçersiz; duvardaki ekranda canlı QR gösterin.'
                               : 'ℹ️ Dönen QR kapatıldı. Basılı sabit QR yeniden geçerli.'
                           );
                           setTimeout(() => setSavedNotice(null), 5000);
-                        } catch {
-                          setConfig(nextConfig);
+                        } catch (err: any) {
+                          setLocationNotice(`⚠️ Kaydedilemedi: ${err?.message || 'Bilinmeyen hata'}`);
+                          setTimeout(() => setLocationNotice(null), 6000);
                         }
                       }}
                       className="sr-only peer"
@@ -569,28 +544,25 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                     <input
                       type="checkbox"
                       checked={config.enableGeofence}
-                      onChange={(e) => {
+                      onChange={async (e) => {
                         const isGeo = e.target.checked;
-                        const tokenVal = (config.token || PDKS_SYSTEM_API_KEY).trim();
-                        const portable = `PDKS:WALL:${tokenVal}:GEO:${isGeo ? 1 : 0}:${config.latitude || 41.0082}:${config.longitude || 28.9784}:${config.radiusMeters || 250}`;
-                        const nextConfig: CompanyWallQRConfig = {
-                          ...config,
-                          enableGeofence: isGeo,
-                          qrPayload: portable,
-                        };
+                        const nextConfig: CompanyWallQRConfig = { ...config, enableGeofence: isGeo };
                         try {
-                          const saved = pdksStorage.saveCompanyWallQR(nextConfig, activeUser);
+                          const saved = await pdksStorage.saveCompanyWallQR(nextConfig, activeUser);
                           setConfig(saved);
+                          generateQRDataURL(wallQRPayloadOf(saved), { width: 360, margin: 1 }).then((url) => setQrUrl(url));
                           setSavedNotice(
                             isGeo
                               ? '✅ GPS Doğrulaması aktif edildi ve tüm cihazlara uygulandı.'
                               : 'ℹ️ GPS Doğrulaması kapatıldı. QR taramalarında konum izni istenmeyecektir.'
                           );
                           setTimeout(() => setSavedNotice(null), 4000);
-                        } catch {
+                        } catch (err: any) {
+                          // Show the form so the admin can enter a location, but don't pretend it was saved
                           setConfig(nextConfig);
+                          setLocationNotice(`⚠️ Kaydedilemedi: ${err?.message || 'Bilinmeyen hata'}`);
+                          setTimeout(() => setLocationNotice(null), 8000);
                         }
-                        generateQRDataURL(portable, { width: 360, margin: 1 }).then((url) => setQrUrl(url));
                       }}
                       className="sr-only peer"
                     />
@@ -605,13 +577,19 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
 
                 {config.enableGeofence && (
                   <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2.5">
+                    <GeofenceMapPicker
+                      latitude={typeof config.latitude === 'number' ? config.latitude : undefined}
+                      longitude={typeof config.longitude === 'number' ? config.longitude : undefined}
+                      radiusMeters={Number(config.radiusMeters) || 250}
+                      onChange={(lat, lon) => setConfig((prev) => ({ ...prev, latitude: lat, longitude: lon }))}
+                    />
                     <div className="grid grid-cols-2 gap-2">
                       <div>
                         <label className="text-[10px] font-semibold text-slate-600">İşyeri Enlem (Lat)</label>
                         <input
                           type="number"
                           step="any"
-                          value={config.latitude}
+                          value={config.latitude ?? ''}
                           onChange={(e) => {
                             const val = e.target.value;
                             setConfig({ ...config, latitude: val === '' ? ('' as any) : parseFloat(val) || 0 });
@@ -624,7 +602,7 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                         <input
                           type="number"
                           step="any"
-                          value={config.longitude}
+                          value={config.longitude ?? ''}
                           onChange={(e) => {
                             const val = e.target.value;
                             setConfig({ ...config, longitude: val === '' ? ('' as any) : parseFloat(val) || 0 });
@@ -694,8 +672,15 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
                     </button>
 
                     {locationNotice && (
-                      <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 p-2 rounded-lg font-medium animate-fade-in flex items-start gap-1.5">
-                        <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                      <div
+                        role={locationNotice.startsWith('⚠️') ? 'alert' : 'status'}
+                        className={`text-[11px] p-2 rounded-lg font-medium animate-fade-in flex items-start gap-1.5 border ${
+                          locationNotice.startsWith('⚠️')
+                            ? 'text-red-800 bg-red-50 border-red-200'
+                            : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                        }`}
+                      >
+                        {!locationNotice.startsWith('⚠️') && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />}
                         <span>{locationNotice}</span>
                       </div>
                     )}
@@ -704,6 +689,11 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
               </div>
 
               <div className="pt-2 space-y-2">
+                {!config.enableGeofence && locationNotice?.startsWith('⚠️') && (
+                  <div role="alert" className="text-[11px] p-2 rounded-lg font-medium border text-red-800 bg-red-50 border-red-200">
+                    {locationNotice}
+                  </div>
+                )}
                 <button
                   type="button"
                   onClick={handleSaveSettings}

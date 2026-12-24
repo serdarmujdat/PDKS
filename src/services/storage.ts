@@ -3405,64 +3405,75 @@ export const pdksStorage = {
     };
   },
 
-  saveCompanyWallQR(config: CompanyWallQRConfig, caller?: CurrentUser): CompanyWallQRConfig {
+  /**
+   * Saves wall QR / geofence settings on the SERVER and only then locally.
+   * Throws with the server's message if the server rejects the change (e.g. invalid coordinates).
+   */
+  async saveCompanyWallQR(config: CompanyWallQRConfig, caller?: CurrentUser): Promise<CompanyWallQRConfig> {
     const active = caller || this.getActiveUser();
     if (!this.canAccessSettings(active)) {
       throw new Error('Yetkisiz İşlem: İşyeri konumunu ve geofence parametrelerini belirleme yetkiniz bulunmamaktadır.');
     }
-    const current = this.getInternalCompanyWallQR();
-    const sanitized: CompanyWallQRConfig = {
-      ...config,
-      companyName: sanitizeString(current.companyName || config.companyName, 100) || DEFAULT_COMPANY_NAME,
+    const toCoord = (v: unknown) =>
+      v === undefined || v === null || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v);
+    const lat = toCoord(config.latitude);
+    const lon = toCoord(config.longitude);
+    const body = {
       branchName: sanitizeString(config.branchName, 100) || 'İşyeri',
       installationLocation: sanitizeString(config.installationLocation, 150) || 'Ana Giriş Turnikesi',
-      latitude: Number.isFinite(config.latitude) ? Math.max(-90, Math.min(90, config.latitude)) : (undefined as unknown as number),
-      longitude: Number.isFinite(config.longitude) ? Math.max(-180, Math.min(180, config.longitude)) : (undefined as unknown as number),
+      latitude: Number.isFinite(lat) ? lat : null,
+      longitude: Number.isFinite(lon) ? lon : null,
       radiusMeters: Math.max(10, Math.min(5000, Number(config.radiusMeters) || 250)),
       enableGeofence: config.enableGeofence !== false,
+      enableRotatingQR: Boolean(config.enableRotatingQR),
     };
-    localStorage.setItem(STORAGE_KEYS.COMPANY_WALL_QR, JSON.stringify(sanitized));
-    window.dispatchEvent(new CustomEvent('pdks-wall-qr-updated', { detail: sanitized }));
-    window.dispatchEvent(new CustomEvent('pdks-data-synced'));
-
-    // Persist to backend server so any other device fetches the updated location & geofence setting
-    if (typeof window !== 'undefined' && typeof fetch === 'function') {
-      fetch('/api/company/wall-qr', {
+    let res: Response;
+    try {
+      res = await fetch('/api/company/wall-qr', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(sanitized),
-      }).then(async (res) => {
-        if (res.ok) {
-          const json = await res.json();
-          if (json && typeof json.version === 'number') {
-            localDbVersion = json.version;
-            try { localStorage.setItem('pdks_db_version_v1', String(localDbVersion)); } catch {}
-          }
-        }
-      }).catch((err) => {
-        console.warn('Backend wall-qr sync note (running offline/client):', err);
+        body: JSON.stringify(body),
       });
+    } catch {
+      throw new Error('Sunucuya ulaşılamadı; ayarlar kaydedilmedi.');
     }
-
-    return sanitized;
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.message || `Sunucu ayarları reddetti (HTTP ${res.status}).`);
+    }
+    return this.applyServerWallQR(json.data, json.version);
   },
 
-  rotateCompanyWallQR(caller?: CurrentUser): CompanyWallQRConfig {
+  /** Generates a new wall QR token on the SERVER (old printed posters become invalid). */
+  async rotateCompanyWallQR(caller?: CurrentUser): Promise<CompanyWallQRConfig> {
     const active = caller || this.getActiveUser();
     if (!this.canAccessSettings(active)) {
       throw new Error('Yetkisiz İşlem: Şirket duvar QR güvenlik anahtarını yenileme yetkiniz bulunmamaktadır.');
     }
-    const current = this.getInternalCompanyWallQR();
-    const suffix = Math.random().toString(36).substring(2, 8).toUpperCase();
-    const newToken = `PDKS:WALL:HQ-MAIN:2026-${suffix}`;
-    const updated: CompanyWallQRConfig = {
-      ...current,
-      token: newToken,
-      qrPayload: newToken,
-      lastRotatedAt: new Date().toISOString(),
-    };
-    this.saveCompanyWallQR(updated, active);
-    return updated;
+    let res: Response;
+    try {
+      res = await fetch('/api/company/wall-qr/rotate', { method: 'POST' });
+    } catch {
+      throw new Error('Sunucuya ulaşılamadı; token yenilenmedi.');
+    }
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.success || !json?.data) {
+      throw new Error(json?.message || `Sunucu isteği reddetti (HTTP ${res.status}).`);
+    }
+    return this.applyServerWallQR(json.data, json.version);
+  },
+
+  applyServerWallQR(data: CompanyWallQRConfig, version?: number): CompanyWallQRConfig {
+    const saved: CompanyWallQRConfig = { ...data };
+    delete saved.rotatingSecret;
+    localStorage.setItem(STORAGE_KEYS.COMPANY_WALL_QR, JSON.stringify(saved));
+    if (typeof version === 'number') {
+      localDbVersion = version;
+      try { localStorage.setItem('pdks_db_version_v1', String(localDbVersion)); } catch {}
+    }
+    window.dispatchEvent(new CustomEvent('pdks-wall-qr-updated', { detail: saved }));
+    window.dispatchEvent(new CustomEvent('pdks-data-synced'));
+    return saved;
   },
 
   /**
