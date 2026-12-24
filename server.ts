@@ -11,12 +11,16 @@ import {
   DEFAULT_COMPANY_NAME,
 } from './src/db/defaultData.ts';
 import type { PDKSDatabase } from './src/db/defaultData.ts';
+import { isGeofenceConfigured, verifyGeofence } from './src/utils/geofence.ts';
+import type { GeofenceResult } from './src/utils/geofence.ts';
 import type {
   ActionType,
   AppPageKey,
   AttendanceRecord,
+  CompanyWallQRConfig,
   DeviceEntryApproval,
   Employee,
+  LocationAuditEntry,
   Shift,
   EmployeeShiftAssignment,
   LeaveRequest,
@@ -288,6 +292,31 @@ function verifySuperAdminToken(token: string): boolean {
   return Boolean(extractVerifiedSuperAdminUsername(token));
 }
 
+const USER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Simple in-memory brute-force protection for /api/auth/login
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MS = 5 * 60 * 1000;
+const loginFailures = new Map<string, { count: number; lockedUntil: number }>();
+function loginRateKey(req: Request, username: string): string {
+  return `${String(req.ip || '')}|${username.toLowerCase().trim()}`;
+}
+function isLoginLocked(key: string): number {
+  const e = loginFailures.get(key);
+  if (!e) return 0;
+  if (e.lockedUntil > Date.now()) return e.lockedUntil - Date.now();
+  return 0;
+}
+function registerLoginFailure(key: string): void {
+  const e = loginFailures.get(key) || { count: 0, lockedUntil: 0 };
+  e.count += 1;
+  if (e.count >= LOGIN_MAX_FAILURES) {
+    e.lockedUntil = Date.now() + LOGIN_LOCK_MS;
+    e.count = 0;
+  }
+  loginFailures.set(key, e);
+}
+
 function signUserSessionToken(account: UserAccount): string {
   const payload = Buffer.from(
     JSON.stringify({
@@ -321,6 +350,8 @@ function verifyUserSessionToken(token: string): { sub: string; employeeId?: stri
     if (a.length !== b.length) return null;
     if (!crypto.timingSafeEqual(a, b)) return null;
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    const iat = Number(decoded?.iat);
+    if (!Number.isFinite(iat) || Date.now() - iat > USER_SESSION_TTL_MS) return null;
     if (decoded?.sub && decoded?.role !== 'SUPER_ADMIN') {
       return {
         sub: String(decoded.sub),
@@ -585,8 +616,71 @@ function getPublicDatabaseSnapshot(db: PDKSDatabase): PDKSDatabase {
 
 app.use(express.json({ limit: '25mb' }));
 
+// ---------------------------------------------------------------------------
+// Central API authorization guard.
+// Every /api route requires a valid session unless explicitly public; sensitive
+// routes additionally require specific permissions. Route handlers may apply
+// stricter checks of their own.
+// ---------------------------------------------------------------------------
+type ApiActor = ReturnType<typeof resolveActorServer>;
+type ApiPolicy = 'public' | 'auth' | ((actor: ApiActor, req: Request) => boolean);
+
+const isAdminActor = (a: ApiActor) => a.isSuperAdmin || Boolean(a.perms.isFullAdmin);
+const hasPerm = (key: keyof UserCustomPermissions) => (a: ApiActor) =>
+  isAdminActor(a) || Boolean((a.perms as any)[key]);
+
+const API_POLICIES: Array<{ method: string; pattern: RegExp; policy: ApiPolicy }> = [
+  { method: 'GET', pattern: /^\/api\/health$/, policy: 'public' },
+  { method: 'POST', pattern: /^\/api\/auth\/login$/, policy: 'public' },
+  { method: 'GET', pattern: /^\/api\/company\/(name|logo)$/, policy: 'public' },
+  { method: 'GET', pattern: /^\/api\/system\/settings$/, policy: 'public' },
+  { method: 'GET', pattern: /^\/api\/avatars\/[^/]+$/, policy: 'public' },
+  { method: 'GET', pattern: /^\/api\/events$/, policy: 'public' },
+  // Snapshot is sanitized per actor inside the handler (anonymous => minimal public data)
+  { method: 'GET', pattern: /^\/api\/db\/sync$/, policy: 'public' },
+
+  { method: 'POST', pattern: /^\/api\/reset-to-demo$/, policy: (a) => a.isSuperAdmin },
+  { method: 'POST', pattern: /^\/api\/db\/restore-snapshot$/, policy: isAdminActor },
+  { method: 'POST', pattern: /^\/api\/company\/wall-qr(\/rotate)?$/, policy: hasPerm('canManageSettings') },
+  { method: 'POST', pattern: /^\/api\/company\/logo$/, policy: hasPerm('canManageSettings') },
+  { method: 'POST', pattern: /^\/api\/kiosk\/lock-password$/, policy: hasPerm('canManageDevices') },
+  { method: 'GET', pattern: /^\/api\/kiosk\/lock-password$/, policy: (a) => isKioskOperatorServer(a) },
+  { method: 'POST', pattern: /^\/api\/(permissions\/update|super-admin\/permissions)$/, policy: hasPerm('canManagePermissions') },
+  { method: 'POST', pattern: /^\/api\/supervisor-assignments$/, policy: hasPerm('canManagePermissions') },
+  { method: 'GET', pattern: /^\/api\/accounts$/, policy: hasPerm('canManagePermissions') },
+  { method: 'POST', pattern: /^\/api\/records$/, policy: hasPerm('canCreate') },
+  { method: 'DELETE', pattern: /^\/api\/records\/[^/]+$/, policy: hasPerm('canDelete') },
+  { method: 'PUT', pattern: /^\/api\/shifts$/, policy: hasPerm('canManageShifts') },
+  { method: 'DELETE', pattern: /^\/api\/shifts\/[^/]+$/, policy: hasPerm('canManageShifts') },
+  { method: 'POST', pattern: /^\/api\/employees\/[^/]+\/photo-(approve|reject)$/, policy: hasPerm('canApprove') },
+  { method: 'PUT', pattern: /^\/api\/employees\/[^/]+\/photo-direct$/, policy: hasPerm('canEdit') },
+  {
+    method: 'POST',
+    pattern: /^\/api\/employees\/[^/]+\/photo-request$/,
+    policy: (a, req) => hasPerm('canEdit')(a) || a.account?.employeeId === req.path.split('/')[3],
+  },
+  { method: 'POST', pattern: /^\/api\/leaves\/[^/]+\/approve$/, policy: hasPerm('canApprove') },
+  { method: 'DELETE', pattern: /^\/api\/leaves\/[^/]+$/, policy: hasPerm('canDelete') },
+  { method: 'POST', pattern: /^\/api\/overtime\/[^/]+\/(approve|reject)$/, policy: hasPerm('canApprove') },
+  { method: 'DELETE', pattern: /^\/api\/notifications$/, policy: hasPerm('canClearLogs') },
+];
+
+app.use('/api', (req: Request, res: Response, next) => {
+  const fullPath = `/api${req.path}`;
+  const rule = API_POLICIES.find((r) => r.method === req.method && r.pattern.test(fullPath));
+  if (rule?.policy === 'public') return next();
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated) {
+    return res.status(401).json({ success: false, message: 'Oturum doğrulanamadı. Lütfen giriş yapın.' });
+  }
+  if (rule && typeof rule.policy === 'function' && !rule.policy(actor, req)) {
+    return res.status(403).json({ success: false, message: 'Bu işlem için yetkiniz yok.' });
+  }
+  return next();
+});
+
 // Persistent Database Directory & Files
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.PDKS_DATA_DIR ? path.resolve(process.env.PDKS_DATA_DIR) : path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'pdks-database.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'system-settings.json');
 const AVATARS_DIR = path.join(DATA_DIR, 'avatars');
@@ -1030,6 +1124,7 @@ function loadDatabase(): PDKSDatabase {
 }
 
 let dbState: PDKSDatabase = loadDatabase();
+dbState.companyWallQR = normalizeWallQRConfigServer(dbState.companyWallQR);
 
 function saveDatabase(data: PDKSDatabase) {
   const tempFile = `${DB_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
@@ -1107,7 +1202,48 @@ app.get('/api/events', (_req: Request, res: Response) => {
 });
 
 // 2. Full or Incremental Database Synchronization
+function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>): Partial<PDKSDatabase> {
+  const full = getPublicDatabaseSnapshot(dbState);
+  if (!actor.isAuthenticated) {
+    // Anonymous visitors (login screen) only receive branding data.
+    return {
+      version: full.version,
+      lastUpdated: full.lastUpdated,
+      companyName: full.companyName,
+      systemSettings: full.systemSettings,
+      companyLogo: full.companyLogo,
+    };
+  }
+  const canSeePasswords = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin || actor.perms.canManagePermissions);
+  const isPlainEmployee =
+    !actor.isSuperAdmin && actor.account?.role === 'personel' && !actor.perms.isFullAdmin;
+  const ownEmpId = actor.account?.employeeId;
+  const snap: PDKSDatabase = {
+    ...full,
+    accounts: full.accounts.map((a) => {
+      if (canSeePasswords) return a;
+      const { password: _pw, ...rest } = a;
+      return rest as UserAccount;
+    }),
+  };
+  delete (snap as any).locationAuditLog;
+  if (!actor.isSuperAdmin && !actor.perms.isFullAdmin && !actor.perms.canManageDevices) {
+    snap.kioskLockPassword = '';
+  }
+  if (isPlainEmployee) {
+    // IDOR: a plain employee only receives their own attendance / leave / overtime / device data.
+    snap.records = snap.records.filter((r) => r.employeeId === ownEmpId);
+    snap.leaves = (snap.leaves || []).filter((l: any) => l.employeeId === ownEmpId);
+    snap.overtime = (snap.overtime || []).filter((o: any) => o.employeeId === ownEmpId);
+    snap.deviceApprovals = (snap.deviceApprovals || []).filter((d) => d.employeeId === ownEmpId);
+    snap.notifications = (snap.notifications || []).filter((n) => !n.employeeId || n.employeeId === ownEmpId);
+    snap.accounts = snap.accounts.filter((a) => a.id === actor.account?.id);
+  }
+  return snap;
+}
+
 app.get('/api/db/sync', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
   const clientVersion = Number(req.query.version);
   if (Number.isFinite(clientVersion) && clientVersion === dbState.version) {
     return res.json({
@@ -1123,7 +1259,7 @@ app.get('/api/db/sync', (req: Request, res: Response) => {
     upToDate: false,
     version: dbState.version,
     lastUpdated: dbState.lastUpdated,
-    data: getPublicDatabaseSnapshot(dbState),
+    data: getSnapshotForActorServer(actor),
   });
 });
 
@@ -1224,10 +1360,196 @@ function mergePreservingServerArchivedAccounts(incoming: UserAccount[]): UserAcc
   return Array.from(byId.values());
 }
 
+const SYNC_PROTECTED_ACCOUNT_FIELDS: Array<keyof UserAccount> = [
+  'role',
+  'formerRole',
+  'customPermissions',
+  'isActive',
+  'isArchived',
+  'archivedAt',
+  'archivedBy',
+  'isShiftSupervisor',
+  'assignedEmployeeIds',
+  'can_manage_shifts',
+  'manager_id',
+  'employeeId',
+  'username',
+  'registeredDeviceId',
+  'registeredMacAddress',
+  'registeredDeviceFingerprint',
+  'registeredDeviceName',
+  'registeredDeviceAt',
+];
+const SYNC_PROTECTED_EMPLOYEE_FIELDS: Array<keyof Employee> = [
+  'currentPresence',
+  'lastActionTime',
+  'status',
+  'isArchived',
+  'archivedAt',
+  'archivedBy',
+  'qrToken',
+  'shiftId',
+  'manager_id',
+  'department',
+  'registeredDeviceId',
+  'registeredMacAddress',
+  'registeredDeviceFingerprint',
+  'registeredDeviceName',
+  'registeredDeviceAt',
+];
+const RECENT_RECORD_PROTECTION_MS = 10 * 60 * 1000;
+
+function upsertOwnItemsServer<T extends { id: string; employeeId?: string }>(
+  current: T[],
+  incoming: unknown,
+  ownEmployeeId: string | undefined
+): T[] {
+  if (!Array.isArray(incoming) || !ownEmployeeId) return current;
+  const next = [...current];
+  for (const item of filterVisibleItems(incoming as T[])) {
+    if (!item || !item.id || item.employeeId !== ownEmployeeId) continue;
+    const idx = next.findIndex((c) => c.id === item.id);
+    if (idx >= 0) {
+      if (next[idx].employeeId !== ownEmployeeId) continue;
+      next[idx] = { ...next[idx], ...item };
+    } else {
+      next.unshift(item);
+    }
+  }
+  return next;
+}
+
+/**
+ * Attendance records are server-authoritative:
+ *  - New punch records (kiosk/mobile) can ONLY be created via /api/scan or /api/attendance/mobile-punch.
+ *  - New manual records require canCreate; edits require canEdit; deletions require canDelete/canClearLogs.
+ *  - Recently created records are never dropped by a (possibly stale) bulk sync.
+ *  - Server-verified punch fields (time, type, location) cannot be rewritten through sync.
+ */
+function mergeRecordsFromSyncServer(incoming: unknown, actor: ApiActor): AttendanceRecord[] {
+  const current = Array.isArray(dbState.records) ? dbState.records : [];
+  if (!Array.isArray(incoming)) return current;
+  const admin = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin);
+  const canCreate = admin || Boolean(actor.perms.canCreate);
+  const canEdit = admin || Boolean(actor.perms.canEdit);
+  const canDelete = admin || Boolean(actor.perms.canDelete || actor.perms.canClearLogs);
+  const incomingById = new Map<string, AttendanceRecord>();
+  for (const r of filterVisibleItems(incoming as AttendanceRecord[])) {
+    if (r && r.id) incomingById.set(r.id, r);
+  }
+  const nowMs = Date.now();
+  const result: AttendanceRecord[] = [];
+  for (const cur of current) {
+    const inc = incomingById.get(cur.id);
+    incomingById.delete(cur.id);
+    if (!inc) {
+      const isRecent = nowMs - Date.parse(cur.timestamp || '') < RECENT_RECORD_PROTECTION_MS;
+      if (canDelete && !isRecent) continue; // deleted by an authorized user
+      result.push(cur);
+      continue;
+    }
+    if (!canEdit) {
+      result.push(cur);
+      continue;
+    }
+    if (cur.serverVerified) {
+      // Only annotations may change on server-verified punches
+      result.push({ ...cur, note: inc.note, status: inc.status ?? cur.status, lateMinutes: inc.lateMinutes ?? cur.lateMinutes });
+    } else {
+      result.push({ ...cur, ...inc, serverVerified: undefined });
+    }
+  }
+  if (canCreate) {
+    for (const inc of incomingById.values()) {
+      // Never accept client-fabricated kiosk/mobile punches
+      if (inc.method !== 'manual_admin') continue;
+      result.unshift({
+        ...inc,
+        serverVerified: undefined,
+        geofenceVerified: false,
+        note: inc.note || `Manuel kayıt (${actor.actorName})`,
+      });
+    }
+  }
+  return result;
+}
+
+function mergeAccountsFromSyncServer(incoming: unknown, actor: ApiActor): UserAccount[] {
+  if (!Array.isArray(incoming)) return dbState.accounts;
+  const canManage = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin || actor.perms.canManagePermissions);
+  const sanitized = (incoming as UserAccount[]).map((a) => {
+    if (!a || !a.id) return a;
+    const existing = dbState.accounts.find((cur) => cur.id === a.id);
+    const copy: UserAccount = { ...a };
+    // Missing/blank password in payload (passwords are stripped from snapshots) => keep server copy
+    if (existing && (!copy.password || !String(copy.password).trim())) copy.password = existing.password;
+    return copy;
+  });
+  if (canManage) return mergePreservingServerArchivedAccounts(sanitized);
+  // Non-managers may only touch their own account, and never privilege/identity fields
+  const ownId = actor.account?.id;
+  return dbState.accounts.map((cur) => {
+    if (cur.id !== ownId) return cur;
+    const inc = sanitized.find((a) => a && a.id === ownId);
+    if (!inc) return cur;
+    const next: UserAccount = { ...cur, ...inc };
+    for (const f of SYNC_PROTECTED_ACCOUNT_FIELDS) (next as any)[f] = (cur as any)[f];
+    return next;
+  });
+}
+
+function mergeEmployeesFromSyncServer(incoming: unknown, actor: ApiActor): Employee[] {
+  if (!Array.isArray(incoming)) return dbState.employees;
+  const canManage = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin || actor.perms.canEdit || actor.perms.canCreate);
+  const merged = canManage
+    ? mergePreservingServerArchivedEmployees(incoming as Employee[])
+    : dbState.employees.map((cur) => {
+        if (cur.id !== actor.account?.employeeId) return cur;
+        const inc = (incoming as Employee[]).find((e) => e && e.id === cur.id);
+        if (!inc) return cur;
+        const next: Employee = { ...cur, ...inc };
+        for (const f of SYNC_PROTECTED_EMPLOYEE_FIELDS) (next as any)[f] = (cur as any)[f];
+        return next;
+      });
+  // Presence is driven exclusively by server-verified punches
+  return merged.map((e) => {
+    const cur = dbState.employees.find((c) => c.id === e.id);
+    return cur ? { ...e, currentPresence: cur.currentPresence, lastActionTime: cur.lastActionTime } : { ...e, currentPresence: 'outside' };
+  });
+}
+
+function normalizeWallQRConfigServer(cfg: any): CompanyWallQRConfig {
+  const base = { ...(cfg || {}) } as CompanyWallQRConfig;
+  // Secure default: geofence is ON unless explicitly disabled by an authorized admin.
+  base.enableGeofence = cfg?.enableGeofence !== false;
+  const lat = Number(cfg?.latitude);
+  const lon = Number(cfg?.longitude);
+  base.latitude = Number.isFinite(lat) && lat >= -90 && lat <= 90 ? lat : (undefined as any);
+  base.longitude = Number.isFinite(lon) && lon >= -180 && lon <= 180 ? lon : (undefined as any);
+  const rad = Number(cfg?.radiusMeters);
+  base.radiusMeters = Number.isFinite(rad) && rad > 0 ? Math.max(10, Math.min(5000, Math.round(rad))) : 250;
+  return base;
+}
+
+function buildWallQRPayloadServer(cfg: CompanyWallQRConfig): string {
+  // Coordinates in the printed QR are informational only; the server never trusts them.
+  return `PDKS:WALL:${cfg.token}:GEO:${cfg.enableGeofence ? 1 : 0}`;
+}
+
+function sanitizeWallQRFromSyncServer(data: any): CompanyWallQRConfig {
+  const currentCompanyName =
+    dbState.systemSettings?.companyName || dbState.companyName || dbState.companyWallQR?.companyName || DEFAULT_COMPANY_NAME;
+  return normalizeWallQRConfigServer({ ...dbState.companyWallQR, ...data, companyName: currentCompanyName });
+}
+
 app.post('/api/db/sync', (req: Request, res: Response) => {
   try {
-    const { updates, collection, data } = req.body || {};
-
+    const actor = resolveActorServer(req);
+    if (!actor.isAuthenticated) {
+      return res.status(401).json({ success: false, message: 'Oturum doğrulanamadı.' });
+    }
+    const { updates: rawUpdates, collection, data } = req.body || {};
+    let updates: Record<string, any> | undefined;
     if (collection && data !== undefined) {
       if (collection === 'companyName' || collection === 'systemSettings') {
         return res.status(403).json({
@@ -1241,82 +1563,95 @@ app.post('/api/db/sync', (req: Request, res: Response) => {
           message: 'Vardiya atamaları yalnızca yetkilendirilmiş /api/employee-shifts uç noktaları üzerinden güncellenebilir.',
         });
       }
-      if (collection === 'companyLogo' && typeof data === 'string' && data.trim().startsWith('blob:')) {
-        return res.status(400).json({ success: false, message: 'Geçici blob: logo adresi kaydedilemez.' });
-      }
-      if (collection === 'companyWallQR' && data && typeof data === 'object') {
-        const currentCompanyName =
-          dbState.systemSettings?.companyName ||
-          dbState.companyName ||
-          dbState.companyWallQR?.companyName ||
-          DEFAULT_COMPANY_NAME;
-        dbState.companyWallQR = {
-          ...data,
-          companyName: currentCompanyName,
-        };
-      } else if (collection === 'employees' && Array.isArray(data)) {
-        dbState.employees = mergePreservingServerArchivedEmployees(data as Employee[]);
-      } else if (collection === 'accounts' && Array.isArray(data)) {
-        dbState.accounts = mergePreservingServerArchivedAccounts(data as UserAccount[]);
-      } else {
-        const sanitizedData = Array.isArray(data) ? filterVisibleItems(data) : data;
-        (dbState as any)[collection] = sanitizedData;
-      }
-      broadcastUpdate(`Updated collection ${collection}`, collection);
-      return res.json({
-        success: true,
-        version: dbState.version,
-        lastUpdated: dbState.lastUpdated,
-        data: getPublicDatabaseSnapshot(dbState),
-      });
+      updates = { [collection]: data };
+    } else if (rawUpdates && typeof rawUpdates === 'object') {
+      updates = rawUpdates;
+    }
+    if (!updates) {
+      return res.status(400).json({ success: false, message: 'Geçersiz sync gövdesi.' });
     }
 
-    if (updates && typeof updates === 'object') {
-      const allowedKeys = [
-        'employees', 'records', 'shifts', 'leaves', 'overtime',
-        'notifications', 'companyWallQR', 'companyLogo', 'kioskLockPassword',
-        'supervisorAssignments', 'accounts', 'deviceApprovals', 'settings',
-      ];
-      for (const key of allowedKeys) {
-        if (updates[key] !== undefined) {
-          if (key === 'companyLogo' && typeof updates[key] === 'string' && updates[key].trim().startsWith('blob:')) {
-            continue;
+    const admin = actor.isSuperAdmin || Boolean(actor.perms.isFullAdmin);
+    const can = (k: keyof UserCustomPermissions) => admin || Boolean((actor.perms as any)[k]);
+    const ownEmpId = actor.account?.employeeId;
+    const ignored: string[] = [];
+
+    for (const key of Object.keys(updates)) {
+      const value = updates[key];
+      if (value === undefined) continue;
+      switch (key) {
+        case 'records':
+          dbState.records = mergeRecordsFromSyncServer(value, actor);
+          break;
+        case 'employees':
+          dbState.employees = mergeEmployeesFromSyncServer(value, actor);
+          break;
+        case 'accounts':
+          dbState.accounts = mergeAccountsFromSyncServer(value, actor);
+          break;
+        case 'leaves':
+        case 'overtime':
+        case 'deviceApprovals':
+          if (can('canApprove') || can('canEdit')) {
+            (dbState as any)[key] = Array.isArray(value) ? filterVisibleItems(value) : (dbState as any)[key];
+          } else {
+            (dbState as any)[key] = upsertOwnItemsServer((dbState as any)[key] || [], value, ownEmpId);
           }
-          if (key === 'companyWallQR' && updates[key] && typeof updates[key] === 'object') {
-            const currentCompanyName =
-              dbState.systemSettings?.companyName ||
-              dbState.companyName ||
-              dbState.companyWallQR?.companyName ||
-              DEFAULT_COMPANY_NAME;
-            dbState.companyWallQR = {
-              ...updates[key],
-              companyName: currentCompanyName,
-            };
-            continue;
+          break;
+        case 'notifications':
+          if (can('canClearLogs') || can('canManageSettings')) {
+            dbState.notifications = Array.isArray(value) ? filterVisibleItems(value) : dbState.notifications;
+          } else if (Array.isArray(value)) {
+            // Append-only + read-state for everybody else
+            const byId = new Map(dbState.notifications.map((n) => [n.id, n] as const));
+            for (const n of filterVisibleItems(value as PDKSNotification[])) {
+              if (!n || !n.id) continue;
+              const cur = byId.get(n.id);
+              if (cur) cur.read = Boolean(n.read) || cur.read;
+              else if (!n.employeeId || n.employeeId === ownEmpId) dbState.notifications.unshift(n);
+            }
           }
-          if (key === 'employees' && Array.isArray(updates[key])) {
-            dbState.employees = mergePreservingServerArchivedEmployees(updates[key] as Employee[]);
-            continue;
-          }
-          if (key === 'accounts' && Array.isArray(updates[key])) {
-            dbState.accounts = mergePreservingServerArchivedAccounts(updates[key] as UserAccount[]);
-            continue;
-          }
-          (dbState as any)[key] = Array.isArray(updates[key])
-            ? filterVisibleItems(updates[key])
-            : updates[key];
-        }
+          break;
+        case 'companyWallQR':
+          if (can('canManageSettings') && value && typeof value === 'object') {
+            dbState.companyWallQR = sanitizeWallQRFromSyncServer(value);
+          } else ignored.push(key);
+          break;
+        case 'companyLogo':
+          if (can('canManageSettings') && typeof value === 'string' && !value.trim().startsWith('blob:')) {
+            dbState.companyLogo = value;
+          } else ignored.push(key);
+          break;
+        case 'kioskLockPassword':
+          if (can('canManageDevices') && typeof value === 'string') dbState.kioskLockPassword = value;
+          else ignored.push(key);
+          break;
+        case 'settings':
+          if (can('canManageSettings') && value && typeof value === 'object') {
+            dbState.settings = { ...dbState.settings, ...value };
+          } else ignored.push(key);
+          break;
+        case 'shifts':
+          if (can('canManageShifts') && Array.isArray(value)) dbState.shifts = filterVisibleItems(value);
+          else ignored.push(key);
+          break;
+        case 'supervisorAssignments':
+          if (can('canManagePermissions') && Array.isArray(value)) dbState.supervisorAssignments = filterVisibleItems(value);
+          else ignored.push(key);
+          break;
+        default:
+          ignored.push(key);
       }
-      broadcastUpdate('Batch update', 'all');
-      return res.json({
-        success: true,
-        version: dbState.version,
-        lastUpdated: dbState.lastUpdated,
-        data: getPublicDatabaseSnapshot(dbState),
-      });
     }
 
-    return res.status(400).json({ success: false, message: 'Geçersiz sync gövdesi.' });
+    broadcastUpdate(collection ? `Updated collection ${collection}` : 'Batch update', collection || 'all');
+    return res.json({
+      success: true,
+      version: dbState.version,
+      lastUpdated: dbState.lastUpdated,
+      ignored,
+      data: getSnapshotForActorServer(actor),
+    });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err?.message || 'Sync hatası' });
   }
@@ -1515,11 +1850,11 @@ app.post('/api/db/restore-snapshot', (req: Request, res: Response) => {
     }
 
     if (snapshot.companyWallQR && typeof snapshot.companyWallQR === 'object') {
-      dbState.companyWallQR = {
+      dbState.companyWallQR = normalizeWallQRConfigServer({
         ...dbState.companyWallQR,
         ...snapshot.companyWallQR,
         companyName: incomingCompanyName || dbState.companyName,
-      };
+      });
     } else if (incomingCompanyName && dbState.companyWallQR) {
       dbState.companyWallQR.companyName = incomingCompanyName;
     }
@@ -1649,24 +1984,181 @@ function findServerDeviceOwner(
   return null;
 }
 
-// 3. Attendance Scan Endpoint (Kiosk & Mobile QR Scans)
-app.post('/api/scan', (req: Request, res: Response) => {
-  const {
-    employeeId,
-    forcedAction,
-    terminal = 'Terminal',
-    method = 'kiosk_camera',
-    deviceId,
-    macAddress,
-    deviceName,
-    deviceFingerprint,
-  } = req.body || {};
+// ---------------------------------------------------------------------------
+// Server-authoritative geofence & attendance helpers
+// ---------------------------------------------------------------------------
+const KIOSK_REQUIRE_GEOFENCE = String(process.env.KIOSK_REQUIRE_GEOFENCE || '').toLowerCase() === 'true';
+const MAX_LOCATION_AUDIT_ENTRIES = 2000;
 
-  if (!employeeId) {
-    return res.status(400).json({ success: false, message: 'Personel kimliği zorunludur.' });
+function appendLocationAuditServer(entry: Omit<LocationAuditEntry, 'id' | 'timestamp'>): LocationAuditEntry {
+  const full: LocationAuditEntry = {
+    id: `LOC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    timestamp: new Date().toISOString(),
+    ...entry,
+  };
+  if (!Array.isArray(dbState.locationAuditLog)) dbState.locationAuditLog = [];
+  dbState.locationAuditLog.unshift(full);
+  if (dbState.locationAuditLog.length > MAX_LOCATION_AUDIT_ENTRIES) {
+    dbState.locationAuditLog.length = MAX_LOCATION_AUDIT_ENTRIES;
+  }
+  console.warn(
+    `[GEOFENCE] ${full.outcome.toUpperCase()} ${full.employeeId || '-'} reason=${full.reason || '-'} dist=${full.distanceMeters ?? '-'}m acc=${full.accuracyMeters ?? '-'}m ip=${full.ip || '-'}`
+  );
+  return full;
+}
+
+function getClientIpServer(req: Request): string {
+  return String(req.ip || req.socket?.remoteAddress || '');
+}
+
+function computePunctualityServer(
+  emp: Employee,
+  action: ActionType,
+  now: Date
+): { status: AttendanceRecord['status']; lateMinutes: number } {
+  const shifts = Array.isArray(dbState.shifts) ? dbState.shifts : [];
+  const shift = shifts.find((s) => s.id === emp.shiftId) || shifts[0];
+  if (!shift || shift.isOffDay || !shift.startTime || !shift.endTime) {
+    return { status: 'normal', lateMinutes: 0 };
+  }
+  const toMin = (hhmm: string) => {
+    const [h, m] = hhmm.split(':').map(Number);
+    return (h || 0) * 60 + (m || 0);
+  };
+  const cur = now.getHours() * 60 + now.getMinutes();
+  if (action === 'check_in') {
+    const diff = cur - toMin(shift.startTime);
+    if (diff > (Number(shift.toleranceMinutes) || 0)) return { status: 'late', lateMinutes: diff };
+    return { status: 'on_time', lateMinutes: 0 };
+  }
+  if (action === 'check_out') {
+    const end = toMin(shift.endTime);
+    const overnight = toMin(shift.endTime) <= toMin(shift.startTime);
+    if (!overnight && cur < end - 15) return { status: 'early_leave', lateMinutes: 0 };
+    if (!overnight && cur > end + 45) return { status: 'overtime', lateMinutes: 0 };
+  }
+  return { status: 'normal', lateMinutes: 0 };
+}
+
+function findEmployeeByIdOrQrServer(idOrToken: string): Employee | undefined {
+  const needle = String(idOrToken || '').trim();
+  if (!needle) return undefined;
+  return dbState.employees.find((e) => e.id === needle || (Boolean(e.qrToken) && e.qrToken === needle));
+}
+
+function extractWallTokenServer(raw: unknown): string {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  // Accepts plain token or portable payload "PDKS:WALL:<token>:GEO:..."; geo values inside the QR are IGNORED.
+  const m = text.match(/^PDKS:WALL:(.+?)(?::GEO:.*)?$/i);
+  return (m ? m[1] : text).trim();
+}
+
+function isWallTokenValidServer(raw: unknown): boolean {
+  const expected = String(dbState.companyWallQR?.token || '').trim();
+  const provided = extractWallTokenServer(raw);
+  if (!expected || !provided) return false;
+  // The configured token itself may contain the full "PDKS:WALL:..." prefix (legacy rotate format)
+  const expectedCore = extractWallTokenServer(expected);
+  const a = Buffer.from(provided);
+  const candidates = [expected, expectedCore].map((v) => Buffer.from(v));
+  return candidates.some((b) => a.length === b.length && crypto.timingSafeEqual(a, b));
+}
+
+function isKioskOperatorServer(actor: ReturnType<typeof resolveActorServer>): boolean {
+  if (!actor.isAuthenticated) return false;
+  if (actor.isSuperAdmin) return true;
+  const role = actor.account?.role;
+  if (!role || role === 'personel') return false;
+  return Boolean(actor.perms.isFullAdmin || actor.perms.allowedPages?.includes('kiosk'));
+}
+
+// 3. Attendance Scan Endpoint (Kiosk & Mobile QR Scans)
+//   - method 'mobile_scanner' (also POST /api/attendance/mobile-punch): personal phone + company wall QR.
+//       Identity comes ONLY from the session token, wall QR token must match, and the GPS location is
+//       verified on the server against the server-stored geofence (QR-embedded coordinates are ignored).
+//   - method 'kiosk_camera': fixed turnstile/kiosk device. Requires an authenticated kiosk operator
+//       session (never a plain 'personel' account). Location is optional unless KIOSK_REQUIRE_GEOFENCE=true.
+//   - method 'manual_admin': requires create/edit permission.
+function handleAttendanceScan(req: Request, res: Response, forceMobile = false) {
+  const body = req.body || {};
+  const method: AttendanceRecord['method'] = forceMobile
+    ? 'mobile_scanner'
+    : body.method === 'mobile_scanner' || body.method === 'manual_admin'
+      ? body.method
+      : 'kiosk_camera';
+  const { forcedAction, deviceId, macAddress, deviceName, deviceFingerprint } = body;
+  const actor = resolveActorServer(req);
+  const ip = getClientIpServer(req);
+
+  if (!actor.isAuthenticated) {
+    return res.status(401).json({ success: false, message: 'Oturum doğrulanamadı. Lütfen tekrar giriş yapın.' });
   }
 
-  const emp = dbState.employees.find((e) => e.id === employeeId || e.qrToken.includes(employeeId));
+  let emp: Employee | undefined;
+  let terminal = typeof body.terminal === 'string' && body.terminal.trim() ? body.terminal.trim().slice(0, 120) : 'Terminal';
+  let geoResult: GeofenceResult | undefined;
+
+  if (method === 'mobile_scanner') {
+    const ownEmployeeId = actor.account?.employeeId;
+    if (!ownEmployeeId) {
+      return res.status(403).json({ success: false, message: 'Bu hesap bir personel kaydına bağlı değil.' });
+    }
+    // IDOR protection: ignore any employeeId in the body that differs from the session owner
+    if (body.employeeId && body.employeeId !== ownEmployeeId) {
+      return res.status(403).json({ success: false, message: 'Başka bir personelin adına işlem yapamazsınız.' });
+    }
+    emp = dbState.employees.find((e) => e.id === ownEmployeeId);
+    terminal = 'Mobil Tarayıcı (Sabit Duvar QR)';
+    if (!isWallTokenValidServer(body.wallToken ?? body.scannedToken)) {
+      appendLocationAuditServer({
+        employeeId: ownEmployeeId,
+        employeeName: emp?.fullName,
+        outcome: 'rejected',
+        reason: 'INVALID_WALL_QR',
+        method,
+        ip,
+      });
+      return res.status(400).json({
+        success: false,
+        reason: 'INVALID_WALL_QR',
+        message: 'Geçersiz veya süresi dolmuş şirket QR kodu. Lütfen duvardaki güncel QR kodunu okutun.',
+      });
+    }
+    geoResult = verifyGeofence(dbState.companyWallQR, body.location);
+  } else if (method === 'kiosk_camera') {
+    if (!isKioskOperatorServer(actor)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Kiosk işlemleri yalnızca yetkili kiosk/turnike oturumundan yapılabilir.',
+      });
+    }
+    emp = findEmployeeByIdOrQrServer(body.employeeId);
+    if (KIOSK_REQUIRE_GEOFENCE || body.location) {
+      geoResult = verifyGeofence(dbState.companyWallQR, body.location);
+      // When kiosk geofence is not mandatory, a provided-but-failing location is only logged.
+      if (!KIOSK_REQUIRE_GEOFENCE && !geoResult.ok) {
+        appendLocationAuditServer({
+          employeeId: emp?.id,
+          employeeName: emp?.fullName,
+          outcome: 'warning',
+          reason: geoResult.reason,
+          method,
+          distanceMeters: geoResult.distanceMeters,
+          accuracyMeters: geoResult.accuracyMeters,
+          ip,
+        });
+        geoResult = undefined;
+      }
+    }
+  } else {
+    if (!(actor.isSuperAdmin || actor.perms.canCreate || actor.perms.canEdit)) {
+      return res.status(403).json({ success: false, message: 'Manuel kayıt için yetkiniz yok.' });
+    }
+    emp = findEmployeeByIdOrQrServer(body.employeeId);
+    terminal = `Manuel (${actor.actorName})`;
+  }
+
   if (!emp) {
     return res.status(404).json({ success: false, message: 'Personel kaydı sistemde bulunamadı.' });
   }
@@ -1678,12 +2170,70 @@ app.post('/api/scan', (req: Request, res: Response) => {
     });
   }
 
+  if (geoResult && !geoResult.ok) {
+    appendLocationAuditServer({
+      employeeId: emp.id,
+      employeeName: emp.fullName,
+      outcome: 'rejected',
+      reason: geoResult.reason,
+      method,
+      distanceMeters: geoResult.distanceMeters,
+      accuracyMeters: geoResult.accuracyMeters,
+      latitude: geoResult.location?.latitude,
+      longitude: geoResult.location?.longitude,
+      ip,
+    });
+    if (geoResult.reason === 'OUTSIDE_RADIUS') {
+      dbState.notifications.unshift({
+        id: `NOTIF-${Date.now().toString().slice(-6)}-GEO`,
+        type: 'device_alert',
+        title: 'İşyeri Dışı Giriş/Çıkış Denemesi Engellendi',
+        message: `${emp.fullName} (${emp.department}) işyeri sınırı dışından (${geoResult.distanceMeters} m, ±${geoResult.accuracyMeters} m) işlem yapmayı denedi.`,
+        employeeId: emp.id,
+        employeeName: emp.fullName,
+        department: emp.department,
+        timestamp: new Date().toISOString(),
+        severity: 'critical',
+        read: false,
+        targetRole: 'ik_yoneticisi',
+      });
+    }
+    broadcastUpdate(`Geofence rejected for ${emp.fullName}`, 'notifications');
+    return res.status(403).json({
+      success: false,
+      geofencePassed: false,
+      reason: geoResult.reason,
+      message: geoResult.message,
+      distanceMeters: geoResult.distanceMeters,
+      accuracyMeters: geoResult.accuracyMeters,
+      allowedRadiusMeters: geoResult.radiusMeters,
+    });
+  }
+
   const previousPresence = emp.currentPresence || 'outside';
   let action: ActionType = 'check_in';
   let newPresence = 'inside';
   let message = '';
 
-  if (forcedAction && ['check_in', 'check_out', 'break_start', 'break_end'].includes(forcedAction)) {
+  if (method === 'mobile_scanner') {
+    if (previousPresence === 'outside') {
+      action = 'check_in';
+      newPresence = 'inside';
+      message = 'Vardiya Girişi Yapıldı. Hoş geldiniz!';
+    } else if (previousPresence === 'break') {
+      action = 'break_end';
+      newPresence = 'inside';
+      message = 'Moladan Döndü. Mesainiz devam ediyor.';
+    } else if (body.scanMode === 'break') {
+      action = 'break_start';
+      newPresence = 'break';
+      message = 'Mola Başlangıcı Kaydedildi. İyi dinlenmeler!';
+    } else {
+      action = 'check_out';
+      newPresence = 'outside';
+      message = 'Vardiya Çıkışı Yapıldı. İyi akşamlar!';
+    }
+  } else if (forcedAction && ['check_in', 'check_out', 'break_start', 'break_end'].includes(forcedAction)) {
     action = forcedAction as ActionType;
     if (action === 'check_in') newPresence = 'inside';
     else if (action === 'check_out') newPresence = 'outside';
@@ -1711,7 +2261,7 @@ app.post('/api/scan', (req: Request, res: Response) => {
   const cleanMac = typeof macAddress === 'string' && macAddress.trim() ? macAddress.trim().toUpperCase() : undefined;
   const cleanDeviceName = typeof deviceName === 'string' && deviceName.trim() ? deviceName.trim() : undefined;
   const cleanFingerprint = typeof deviceFingerprint === 'string' && deviceFingerprint.trim() ? deviceFingerprint.trim() : undefined;
-  const hasPersonalDevicePayload = method !== 'kiosk_camera' && Boolean(cleanDeviceId || cleanMac || cleanFingerprint);
+  const hasPersonalDevicePayload = method === 'mobile_scanner' && Boolean(cleanDeviceId || cleanMac || cleanFingerprint);
 
   const now = new Date();
   const nowIso = now.toISOString();
@@ -1795,7 +2345,9 @@ app.post('/api/scan', (req: Request, res: Response) => {
   }
 
   // Enforce 1-hour manager-only first check-in gate when employee logged in from a new device
-  if (action === 'check_in' && !req.body?.bypassDeviceLock) {
+  const canBypassDeviceLock =
+    Boolean(body.bypassDeviceLock) && method !== 'mobile_scanner' && (actor.isSuperAdmin || actor.perms.canApprove);
+  if (action === 'check_in' && !canBypassDeviceLock) {
     const approvals = Array.isArray(dbState.deviceApprovals) ? dbState.deviceApprovals : [];
     const nowMs = Date.now();
     const activeLock = approvals.find(
@@ -1846,8 +2398,23 @@ app.post('/api/scan', (req: Request, res: Response) => {
   emp.currentPresence = newPresence as any;
   emp.lastActionTime = timeStr;
 
+  const punctuality = computePunctualityServer(emp, action, now);
+  if (geoResult?.ok && geoResult.location) {
+    appendLocationAuditServer({
+      employeeId: emp.id,
+      employeeName: emp.fullName,
+      outcome: 'accepted',
+      method,
+      distanceMeters: geoResult.distanceMeters,
+      accuracyMeters: geoResult.accuracyMeters,
+      latitude: geoResult.location.latitude,
+      longitude: geoResult.location.longitude,
+      ip,
+    });
+  }
+
   const record: AttendanceRecord = {
-    id: `REC-${Date.now().toString().slice(-6)}`,
+    id: `REC-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
     employeeId: emp.id,
     employeeName: emp.fullName,
     department: emp.department,
@@ -1856,9 +2423,18 @@ app.post('/api/scan', (req: Request, res: Response) => {
     timestamp: nowIso,
     timeStr,
     method,
-    status: 'on_time',
-    lateMinutes: 0,
+    status: punctuality.status,
+    lateMinutes: punctuality.lateMinutes,
     terminal,
+    serverVerified: true,
+    ...(geoResult?.ok && geoResult.location
+      ? {
+          userLocation: { latitude: geoResult.location.latitude, longitude: geoResult.location.longitude },
+          locationAccuracyMeters: geoResult.accuracyMeters,
+          distanceMeters: geoResult.distanceMeters,
+          geofenceVerified: true,
+        }
+      : {}),
     ...(cleanDeviceId ? { deviceId: cleanDeviceId } : {}),
     ...(cleanMac ? { macAddress: cleanMac } : {}),
     ...(cleanDeviceName ? { deviceName: cleanDeviceName } : {}),
@@ -1904,7 +2480,23 @@ app.post('/api/scan', (req: Request, res: Response) => {
     record,
     serverTime: timeStr,
     timestamp: nowIso,
+    geofencePassed: geoResult ? geoResult.ok : undefined,
+    distanceMeters: geoResult?.distanceMeters,
+    allowedRadiusMeters: geoResult?.radiusMeters,
   });
+}
+
+app.post('/api/scan', (req: Request, res: Response) => handleAttendanceScan(req, res, false));
+app.post('/api/attendance/mobile-punch', (req: Request, res: Response) => handleAttendanceScan(req, res, true));
+
+// Location audit log (rejected / accepted punches) — HR only
+app.get('/api/attendance/location-audit', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {
+    return res.status(403).json({ success: false, message: 'Yetkisiz.' });
+  }
+  const limit = Math.max(1, Math.min(500, Number(req.query.limit) || 200));
+  return res.json({ success: true, data: (dbState.locationAuditLog || []).slice(0, limit) });
 });
 
 function archiveEmployeeOrAccountServer(options: {
@@ -2051,6 +2643,10 @@ function archiveEmployeeOrAccountServer(options: {
 }
 
 // 4. Employees CRUD
+function isPlainEmployeeActorServer(actor: ReturnType<typeof resolveActorServer>): boolean {
+  return !actor.isSuperAdmin && !actor.perms.isFullAdmin && actor.account?.role === 'personel';
+}
+
 app.get('/api/employees', (_req: Request, res: Response) => {
   res.json({
     success: true,
@@ -2325,8 +2921,11 @@ app.put('/api/employees/:id/photo-direct', (req: Request, res: Response) => {
 });
 
 // 5. Attendance Records
-app.get('/api/records', (_req: Request, res: Response) => {
-  res.json({ success: true, records: filterVisibleItems(dbState.records) });
+app.get('/api/records', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  const all = filterVisibleItems(dbState.records);
+  const records = isPlainEmployeeActorServer(actor) ? all.filter((r) => r.employeeId === actor.account?.employeeId) : all;
+  res.json({ success: true, records });
 });
 
 app.post('/api/records', (req: Request, res: Response) => {
@@ -2337,11 +2936,23 @@ app.post('/api/records', (req: Request, res: Response) => {
   if (isHiddenSuperAdminItem(record)) {
     return res.status(200).json({ success: true, records: filterVisibleItems(dbState.records) });
   }
+  const recActor = resolveActorServer(req);
   const idx = dbState.records.findIndex((r) => r.id === record.id);
   if (idx >= 0) {
-    dbState.records[idx] = record;
+    if (dbState.records[idx].serverVerified) {
+      // Server-verified punches keep their time/type/location; only annotations may change
+      dbState.records[idx] = { ...dbState.records[idx], note: record.note, status: record.status ?? dbState.records[idx].status };
+    } else {
+      dbState.records[idx] = { ...record, method: 'manual_admin', serverVerified: undefined };
+    }
   } else {
-    dbState.records.unshift(record);
+    dbState.records.unshift({
+      ...record,
+      method: 'manual_admin',
+      serverVerified: undefined,
+      geofenceVerified: false,
+      note: record.note || `Manuel kayıt (${recActor.actorName})`,
+    });
   }
   broadcastUpdate('Record saved', 'records');
   return res.json({ success: true, record, records: filterVisibleItems(dbState.records) });
@@ -2405,14 +3016,22 @@ app.delete('/api/shifts/:id', (req: Request, res: Response) => {
 });
 
 // 7. Leaves
-app.get('/api/leaves', (_req: Request, res: Response) => {
-  res.json({ success: true, leaves: dbState.leaves });
+app.get('/api/leaves', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  const leaves = isPlainEmployeeActorServer(actor)
+    ? dbState.leaves.filter((l) => l.employeeId === actor.account?.employeeId)
+    : dbState.leaves;
+  res.json({ success: true, leaves });
 });
 
 app.post('/api/leaves', (req: Request, res: Response) => {
   const leave: LeaveRequest = req.body;
   if (!leave || !leave.employeeId) {
     return res.status(400).json({ success: false, message: 'Geçersiz izin talebi.' });
+  }
+  const leaveActor = resolveActorServer(req);
+  if (isPlainEmployeeActorServer(leaveActor) && leave.employeeId !== leaveActor.account?.employeeId) {
+    return res.status(403).json({ success: false, message: 'Başka bir personel adına izin talebi oluşturamazsınız.' });
   }
   const id = leave.id || `LR-${Date.now().toString().slice(-4)}`;
   const item: LeaveRequest = { ...leave, id };
@@ -2696,14 +3315,22 @@ app.delete('/api/leaves/:id', (req: Request, res: Response) => {
 });
 
 // 8. Overtime
-app.get('/api/overtime', (_req: Request, res: Response) => {
-  res.json({ success: true, overtime: dbState.overtime });
+app.get('/api/overtime', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  const overtime = isPlainEmployeeActorServer(actor)
+    ? dbState.overtime.filter((o) => o.employeeId === actor.account?.employeeId)
+    : dbState.overtime;
+  res.json({ success: true, overtime });
 });
 
 app.post('/api/overtime', (req: Request, res: Response) => {
   const ot: OvertimeRequest = req.body;
   if (!ot || !ot.employeeId) {
     return res.status(400).json({ success: false, message: 'Geçersiz mesai talebi.' });
+  }
+  const otActor = resolveActorServer(req);
+  if (isPlainEmployeeActorServer(otActor) && ot.employeeId !== otActor.account?.employeeId) {
+    return res.status(403).json({ success: false, message: 'Başka bir personel adına mesai talebi oluşturamazsınız.' });
   }
   const id = ot.id || `OT-${Date.now().toString().slice(-4)}`;
   const item: OvertimeRequest = { ...ot, id };
@@ -2741,8 +3368,13 @@ app.post('/api/overtime/:id/reject', (req: Request, res: Response) => {
 });
 
 // 9. Notifications
-app.get('/api/notifications', (_req: Request, res: Response) => {
-  res.json({ success: true, notifications: filterVisibleItems(dbState.notifications) });
+app.get('/api/notifications', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  const all = filterVisibleItems(dbState.notifications);
+  const notifications = isPlainEmployeeActorServer(actor)
+    ? all.filter((n) => !n.employeeId || n.employeeId === actor.account?.employeeId)
+    : all;
+  res.json({ success: true, notifications });
 });
 
 app.post('/api/notifications', (req: Request, res: Response) => {
@@ -2786,15 +3418,25 @@ app.post('/api/company/wall-qr', (req: Request, res: Response) => {
   try {
     const body = req.body || {};
     const preservedCompanyName = getCanonicalCompanyNameServer(dbState);
-    dbState.companyWallQR = {
+    const next = normalizeWallQRConfigServer({
       ...dbState.companyWallQR,
       ...body,
+      // token/qrPayload are managed only by the rotate endpoint
+      token: dbState.companyWallQR.token,
       companyName: preservedCompanyName,
-      latitude: Number.isFinite(Number(body.latitude)) ? Number(body.latitude) : dbState.companyWallQR.latitude,
-      longitude: Number.isFinite(Number(body.longitude)) ? Number(body.longitude) : dbState.companyWallQR.longitude,
-      radiusMeters: Number.isFinite(Number(body.radiusMeters)) ? Number(body.radiusMeters) : dbState.companyWallQR.radiusMeters,
+      latitude: body.latitude !== undefined ? body.latitude : dbState.companyWallQR.latitude,
+      longitude: body.longitude !== undefined ? body.longitude : dbState.companyWallQR.longitude,
+      radiusMeters: body.radiusMeters !== undefined ? body.radiusMeters : dbState.companyWallQR.radiusMeters,
       enableGeofence: typeof body.enableGeofence === 'boolean' ? body.enableGeofence : dbState.companyWallQR.enableGeofence,
-    };
+    });
+    if (next.enableGeofence && !isGeofenceConfigured(next)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Konum doğrulaması açıkken geçerli bir enlem, boylam ve 10–5000 m arası yarıçap zorunludur.',
+      });
+    }
+    next.qrPayload = buildWallQRPayloadServer(next);
+    dbState.companyWallQR = next;
     broadcastUpdate('Company Wall QR updated', 'companyWallQR');
     return res.json({ success: true, message: 'Şirket Duvar QR ayarları güncellendi.', data: dbState.companyWallQR, version: dbState.version });
   } catch (err: any) {
@@ -2887,15 +3529,10 @@ app.post('/api/company/name', (req: Request, res: Response) => {
 });
 
 app.post('/api/company/wall-qr/rotate', (_req: Request, res: Response) => {
-  const suffix = Math.random().toString(36).substring(2, 8).toUpperCase();
-  const token = `PDKS:WALL:HQ-MAIN:2026-${suffix}`;
-  const isGeo = dbState.companyWallQR.enableGeofence !== false;
-  const lat = dbState.companyWallQR.latitude || 41.0082;
-  const lon = dbState.companyWallQR.longitude || 28.9784;
-  const rad = dbState.companyWallQR.radiusMeters || 250;
-
+  const token = `HQ-${crypto.randomBytes(12).toString('hex').toUpperCase()}`;
+  dbState.companyWallQR = normalizeWallQRConfigServer(dbState.companyWallQR);
   dbState.companyWallQR.token = token;
-  dbState.companyWallQR.qrPayload = `PDKS:WALL:${token}:GEO:${isGeo ? 1 : 0}:${lat}:${lon}:${rad}`;
+  dbState.companyWallQR.qrPayload = buildWallQRPayloadServer(dbState.companyWallQR);
   dbState.companyWallQR.lastRotatedAt = new Date().toISOString();
 
   broadcastUpdate('Company Wall QR rotated', 'companyWallQR');
@@ -3111,6 +3748,14 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
   if (!username || !password) {
     return res.status(400).json({ success: false, message: 'Kullanıcı adı ve şifre zorunludur.' });
   }
+  const rateKey = loginRateKey(req, String(username));
+  const lockedMs = isLoginLocked(rateKey);
+  if (lockedMs > 0) {
+    return res.status(429).json({
+      success: false,
+      message: `Çok sayıda başarısız deneme. ${Math.ceil(lockedMs / 60000)} dakika sonra tekrar deneyin.`,
+    });
+  }
 
   // 1. Check Hidden Super Admin first (never persisted to public accounts, employees, logs or notifications)
   if (verifySuperAdminCredentials(String(username), String(password))) {
@@ -3148,10 +3793,11 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     (u) =>
       (u.username.toLowerCase().replace(/^@+/, '') === cleanUser ||
        (u.employeeId && u.employeeId.toLowerCase() === cleanUser)) &&
-      u.password.trim() === cleanPass
+      String(u.password || '').trim() === cleanPass
   );
 
   if (!user) {
+    registerLoginFailure(rateKey);
     return res.status(401).json({ success: false, message: 'Hatalı kullanıcı adı veya şifre.' });
   }
 
@@ -3175,6 +3821,7 @@ app.post('/api/auth/login', (req: Request, res: Response) => {
     });
   }
 
+  loginFailures.delete(rateKey);
   const userSessionToken = signUserSessionToken(user);
   const resolvedShiftPerm =
     user.role === 'ik_yoneticisi'

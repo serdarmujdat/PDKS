@@ -366,6 +366,9 @@ export interface AttendanceRecord {
   userLocation?: { latitude: number; longitude: number };
   distanceMeters?: number;
   geofenceVerified?: boolean;
+  locationAccuracyMeters?: number;
+  /** true: kayıt sunucu tarafından (konum/kimlik doğrulamasıyla) oluşturuldu */
+  serverVerified?: boolean;
   // Device & Cross-Employee Security Tracking
   deviceId?: string;
   macAddress?: string;
@@ -464,3 +467,18 @@ export interface MobileScanResult {
   deviceApproval?: DeviceEntryApproval;
 }
 
+
+export interface LocationAuditEntry {
+  id: string;
+  timestamp: string;
+  employeeId?: string;
+  employeeName?: string;
+  outcome: 'accepted' | 'rejected' | 'warning';
+  reason?: string;
+  method: 'kiosk_camera' | 'mobile_scanner' | 'manual_admin';
+  distanceMeters?: number;
+  accuracyMeters?: number;
+  latitude?: number;
+  longitude?: number;
+  ip?: string;
+}

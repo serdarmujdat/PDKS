@@ -101,10 +101,16 @@ export const CompanyWallQRModal: React.FC<CompanyWallQRModalProps> = ({ isOpen, 
       const rawLon = config.longitude !== undefined && config.longitude !== null ? Number(config.longitude) : NaN;
       const rawRadius = Number(config.radiusMeters) || 250;
 
-      const validLat = Number.isFinite(rawLat) ? Math.max(-90, Math.min(90, rawLat)) : 41.0082;
-      const validLon = Number.isFinite(rawLon) ? Math.max(-180, Math.min(180, rawLon)) : 28.9784;
-      const validRadius = Math.max(10, Math.min(5000, rawRadius));
       const isGeo = Boolean(config.enableGeofence);
+      const coordsValid =
+        Number.isFinite(rawLat) && Math.abs(rawLat) <= 90 && Number.isFinite(rawLon) && Math.abs(rawLon) <= 180 &&
+        !(Math.abs(rawLat) < 0.0001 && Math.abs(rawLon) < 0.0001);
+      if (isGeo && !coordsValid) {
+        throw new Error('Konum doğrulaması açıkken geçerli enlem/boylam girilmelidir ("Mevcut Konumumu Al" kullanabilirsiniz).');
+      }
+      const validLat = coordsValid ? rawLat : (undefined as unknown as number);
+      const validLon = coordsValid ? rawLon : (undefined as unknown as number);
+      const validRadius = Math.max(10, Math.min(5000, rawRadius));
       const tokenVal = (config.token || PDKS_SYSTEM_API_KEY).trim();
 
       // Embed workplace center and radius directly into portable QR payload

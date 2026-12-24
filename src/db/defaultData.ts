@@ -12,6 +12,7 @@ import type {
   NotificationSettings,
   DeviceEntryApproval,
   SystemSettings,
+  LocationAuditEntry,
 } from '../types/pdks';
 
 const getEnvVar = (viteKey: string, nodeKey: string, fallback: string): string => {
@@ -682,6 +683,7 @@ export interface PDKSDatabase {
   deviceApprovals: DeviceEntryApproval[];
   settings: NotificationSettings;
   systemSettings?: SystemSettings;
+  locationAuditLog?: LocationAuditEntry[];
 }
 
 export function createInitialDatabase(): PDKSDatabase {

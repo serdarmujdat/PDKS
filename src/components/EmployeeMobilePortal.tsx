@@ -351,13 +351,14 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
       // 3-second debounce lock to prevent duplicate read
       scanLockRef.current = true;
 
-      // Execute scan with validated coords
-      const executeScanWithCoords = (locationCoords?: { latitude: number; longitude: number; accuracy?: number }) => {
-        const result = pdksStorage.processMobileScanWithState({
-          employeeId: currentEmp.id,
+      // Server-authoritative punch: the server verifies identity, wall QR token and GPS location.
+      const executeScanWithCoords = async (
+        locationCoords?: { latitude: number; longitude: number; accuracy?: number; timestamp?: number }
+      ) => {
+        const result = await pdksStorage.submitMobilePunchToServer({
           scanMode,
           scannedToken: scannedText,
-          userLocation: locationCoords || userLocation || undefined,
+          location: locationCoords || null,
         });
 
         if (result.success) {
@@ -394,32 +395,35 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
       };
 
       const latestQRConfig = pdksStorage.getCompanyWallQR();
-      if (!latestQRConfig.enableGeofence) {
-        executeScanWithCoords(undefined);
+      if (latestQRConfig.enableGeofence === false) {
+        void executeScanWithCoords(undefined);
         return;
       }
 
       if (navigator.geolocation) {
+        // Always request a FRESH fix (maximumAge: 0); cached positions are rejected by the server anyway.
         navigator.geolocation.getCurrentPosition(
           (pos) => {
             const freshCoords = {
               latitude: pos.coords.latitude,
               longitude: pos.coords.longitude,
               accuracy: pos.coords.accuracy,
+              timestamp: pos.timestamp,
             };
             setUserLocation(freshCoords);
-            executeScanWithCoords(freshCoords);
+            void executeScanWithCoords(freshCoords);
           },
           () => {
-            executeScanWithCoords(userLocation || undefined);
+            // No location => the server rejects and logs the attempt
+            void executeScanWithCoords(undefined);
           },
-          { timeout: 6000, enableHighAccuracy: true, maximumAge: 10000 }
+          { timeout: 10000, enableHighAccuracy: true, maximumAge: 0 }
         );
       } else {
-        executeScanWithCoords(userLocation || undefined);
+        void executeScanWithCoords(undefined);
       }
     },
-    [currentEmp, scanMode, stopCamera, userLocation]
+    [currentEmp, scanMode, stopCamera]
   );
 
   // Attach stream to video whenever element is in DOM or stream updates
