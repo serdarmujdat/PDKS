@@ -226,16 +226,22 @@ export const KioskTerminal: React.FC<KioskTerminalProps> = ({
       rawCode.includes(PDKS_SYSTEM_API_KEY) ||
       (currentWallConfig.token && rawCode.includes(currentWallConfig.token));
 
-    let targetEmployeeId = employeeId;
-
-    // If scanned code is a Company Wall QR, perform giriş/çıkış for the active/current employee!
-    if (!targetEmployeeId && isWallQR) {
-      const activeUser = pdksStorage.getActiveUser();
-      targetEmployeeId =
-        currentUser?.employeeId ||
-        activeUser?.employeeId ||
-        (employees.length > 0 ? employees[0].id : 'EMP-1001');
+    // Company wall QR codes are for personal phones (GPS verified on the server) and can never
+    // be used on the kiosk to punch for the logged-in operator or any default employee.
+    if (!employeeId && isWallQR) {
+      playErrorBuzzer();
+      setScanResult({
+        success: false,
+        message: 'Şirket duvar QR kodu kiosk üzerinde kullanılamaz. Lütfen kişisel personel QR kartınızı okutun.',
+      });
+      setTimeout(() => {
+        setScanResult(null);
+        scanLockRef.current = false;
+      }, 4000);
+      return;
     }
+
+    const targetEmployeeId = employeeId;
 
     if (!targetEmployeeId) {
       playErrorBuzzer();
@@ -258,40 +264,39 @@ export const KioskTerminal: React.FC<KioskTerminalProps> = ({
         ? undefined
         : (directionMode as ActionType);
 
-    const res = pdksStorage.processScan(
-      targetEmployeeId,
-      forcedAction,
-      'kiosk_camera',
-      isWallQR ? 'Turnike / Sabit Duvar QR Terminali' : 'Kiosk Giriş/Çıkış Terminali'
-    );
-
-    if (res.success && res.employee) {
-      playSuccessChime();
-      setScanResult({
-        success: true,
-        message: isWallQR
-          ? `Duvar QR Başarıyla Okundu · ${res.action === 'check_in' ? 'Giriş Başarılı' : 'Çıkış Başarılı'}: ${res.employee.fullName}`
-          : res.message,
-        employee: res.employee,
-        record: res.record,
-        action: res.action,
+    void (async () => {
+      const res = await pdksStorage.submitKioskScanToServer({
+        employeeId: targetEmployeeId,
+        forcedAction,
+        terminal: 'Kiosk Giriş/Çıkış Terminali',
       });
-      setEmployees(pdksStorage.getEmployees());
-      if (onScanComplete) onScanComplete();
-    } else {
-      playErrorBuzzer();
-      setScanResult({
-        success: false,
-        message: res.message,
-      });
-    }
 
-    // Lock for 3.5 seconds to show rich feedback card
-    setTimeout(() => {
-      setScanResult(null);
-      scanLockRef.current = false;
-    }, 3800);
-  }, [directionMode, onScanComplete, currentUser, employees]);
+      if (res.success && res.employee) {
+        playSuccessChime();
+        setScanResult({
+          success: true,
+          message: res.message,
+          employee: res.employee,
+          record: res.record,
+          action: res.action,
+        });
+        setEmployees(pdksStorage.getEmployees());
+        if (onScanComplete) onScanComplete();
+      } else {
+        playErrorBuzzer();
+        setScanResult({
+          success: false,
+          message: res.message,
+        });
+      }
+
+      // Lock for 3.5 seconds to show rich feedback card
+      setTimeout(() => {
+        setScanResult(null);
+        scanLockRef.current = false;
+      }, 3800);
+    })();
+  }, [directionMode, onScanComplete]);
 
   // Torch / Flashlight Toggle Function
   const toggleTorch = useCallback(async (forcedState?: boolean) => {

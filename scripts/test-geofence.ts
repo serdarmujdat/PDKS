@@ -1,0 +1,282 @@
+/**
+ * Uçtan uca güvenlik / konum testi.
+ *
+ *   npm run test:geofence
+ *
+ * Sunucuyu geçici bir veri klasörüyle (gerçek veritabanına dokunmadan) ayrı bir portta başlatır ve
+ * gerçek HTTP istekleriyle şunları doğrular:
+ *   - konum dışı / konumsuz / düşük doğruluklu / eski / gelecekteki konumla giriş REDDEDİLİR
+ *   - QR içine gömülü sahte koordinatlar sunucuda dikkate ALINMAZ
+ *   - yalnızca işyeri yarıçapı içindeki taze, doğru konum KABUL EDİLİR ve kayıt sunucuda oluşur
+ *   - /api/db/sync ile sahte giriş kaydı / presence / rol yükseltme yapılamaz
+ *   - kimlik doğrulamasız kritik uç noktalar 401 döner, şifreler istemciye gönderilmez
+ */
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { haversineMeters, verifyGeofence } from '../src/utils/geofence.ts';
+
+const PORT = 3999;
+const BASE = `http://127.0.0.1:${PORT}`;
+const ADMIN_PASS = 'test-admin-pass';
+const OFFICE = { latitude: 41.0451, longitude: 29.0072 };
+const RADIUS = 150;
+
+let passed = 0;
+const results: string[] = [];
+function ok(name: string) {
+  passed++;
+  results.push(`  ✔ ${name}`);
+}
+
+async function main() {
+  // ---------- 1) Saf birim testleri (Haversine & kurallar) ----------
+  const d = haversineMeters(41.0082, 28.9784, 41.0451, 29.0072);
+  assert.ok(d > 4500 && d < 5000, `haversine ${d}`);
+  ok(`Haversine mesafesi doğru (Sultanahmet→Beşiktaş ≈ ${Math.round(d)} m)`);
+  const cfg = { enableGeofence: true, ...OFFICE, radiusMeters: RADIUS };
+  const now = Date.now();
+  assert.equal(verifyGeofence({ enableGeofence: true, radiusMeters: 100 } as any, { ...OFFICE, accuracy: 5, timestamp: now }).reason, 'GEOFENCE_NOT_CONFIGURED');
+  assert.equal(verifyGeofence({ ...cfg, enableGeofence: undefined }, null).reason, 'LOCATION_MISSING');
+  ok('enableGeofence tanımsızsa varsayılan AÇIK; işyeri konumu yoksa reddedilir (sessiz varsayılan yok)');
+
+  // ---------- 2) Sunucuyu başlat ----------
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdks-test-'));
+  const server = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+    env: {
+      ...process.env,
+      NODE_ENV: 'production',
+      PORT: String(PORT),
+      PDKS_DATA_DIR: dataDir,
+      ADMIN_DEFAULT_PASSWORD: ADMIN_PASS,
+      VITE_ADMIN_DEFAULT_PASSWORD: ADMIN_PASS,
+      SUPER_ADMIN_SESSION_SECRET: 'test-secret',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  server.stdout.on('data', (b) => (serverLog += b));
+  server.stderr.on('data', (b) => (serverLog += b));
+
+  try {
+    for (let i = 0; i < 100; i++) {
+      try {
+        const r = await fetch(`${BASE}/api/health`);
+        if (r.ok) break;
+      } catch {
+        /* not up yet */
+      }
+      await new Promise((r) => setTimeout(r, 200));
+      if (i === 99) throw new Error('Sunucu başlamadı:\n' + serverLog);
+    }
+
+    const call = async (method: string, url: string, body?: unknown, token?: string) => {
+      const res = await fetch(`${BASE}${url}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { 'X-PDKS-Session-Token': token } : {}),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const json: any = await res.json().catch(() => ({}));
+      return { status: res.status, json };
+    };
+
+    // ---------- 3) Kimlik doğrulamasız erişim ----------
+    assert.equal((await call('POST', '/api/reset-to-demo', {})).status, 401);
+    assert.equal((await call('POST', '/api/db/sync', { updates: { records: [] } })).status, 401);
+    assert.equal((await call('POST', '/api/attendance/mobile-punch', { location: OFFICE })).status, 401);
+    assert.equal((await call('POST', '/api/scan', { employeeId: 'EMP-1001' })).status, 401);
+    assert.equal((await call('POST', '/api/company/wall-qr', { enableGeofence: false })).status, 401);
+    ok('Kimliksiz istekler (reset, sync, punch, scan, geofence kapatma) 401 ile reddediliyor');
+
+    const anonSnap = await call('GET', '/api/db/sync?version=0');
+    assert.equal(anonSnap.json.data.accounts, undefined);
+    assert.equal(anonSnap.json.data.records, undefined);
+    ok('Anonim veri özeti yalnızca marka bilgisi içeriyor (hesap/şifre/kayıt yok)');
+
+    // ---------- 4) Oturumlar ----------
+    const adminLogin = await call('POST', '/api/auth/login', { username: 'admin', password: ADMIN_PASS });
+    assert.equal(adminLogin.status, 200, JSON.stringify(adminLogin.json));
+    const admin = adminLogin.json.token as string;
+    const empLogin = await call('POST', '/api/auth/login', { username: 'personel1', password: '123456' });
+    assert.equal(empLogin.status, 200);
+    const emp = empLogin.json.token as string;
+    const empId = empLogin.json.user.employeeId as string;
+
+    const empSnap = await call('GET', '/api/db/sync?version=0', undefined, emp);
+    assert.ok(empSnap.json.data.accounts.every((a: any) => a.password === undefined));
+    assert.ok(empSnap.json.data.records.every((r: any) => r.employeeId === empId));
+    ok('Personel oturumu: şifreler gönderilmiyor, yalnızca kendi kayıtları dönüyor (IDOR)');
+
+    // Personel geofence'i kapatamaz
+    assert.equal((await call('POST', '/api/company/wall-qr', { enableGeofence: false }, emp)).status, 403);
+    const syncWall = await call('POST', '/api/db/sync', { updates: { companyWallQR: { enableGeofence: false } } }, emp);
+    assert.ok(syncWall.json.ignored.includes('companyWallQR'));
+    ok('Personel geofence ayarını ne uç noktadan ne de sync ile değiştirebiliyor');
+
+    // Admin geofence'i konumsuz açamaz; sonra ofisi ayarlar
+    const badCfg = await call('POST', '/api/company/wall-qr', { enableGeofence: true, latitude: 0, longitude: 0 }, admin);
+    assert.equal(badCfg.status, 400);
+    const setCfg = await call('POST', '/api/company/wall-qr', { enableGeofence: true, ...OFFICE, radiusMeters: RADIUS }, admin);
+    assert.equal(setCfg.status, 200);
+    const wallToken = setCfg.json.data.token as string;
+    ok('Geofence açıkken geçersiz (0,0) konum kaydedilemiyor');
+
+    // ---------- 5) Konum reddi senaryoları ----------
+    const punch = (location: any, extra: Record<string, unknown> = {}) =>
+      call('POST', '/api/attendance/mobile-punch', { wallToken, scanMode: 'normal', location, ...extra }, emp);
+    const fresh = () => Date.now();
+    const far = { latitude: 41.0082, longitude: 28.9784 }; // ~4.7 km uzak
+    const near = { latitude: OFFICE.latitude + 0.0003, longitude: OFFICE.longitude }; // ~33 m
+
+    const cases: Array<[string, any, string]> = [
+      ['konum hiç gönderilmeden', undefined, 'LOCATION_MISSING'],
+      ['yarıçap dışından (~4.7 km)', { ...far, accuracy: 10, timestamp: fresh() }, 'OUTSIDE_RADIUS'],
+      ['doğruluk (accuracy) yarıçaptan büyükken', { ...near, accuracy: 500, timestamp: fresh() }, 'ACCURACY_TOO_LOW'],
+      ['accuracy bilgisi olmadan', { ...near, timestamp: fresh() }, 'ACCURACY_TOO_LOW'],
+      ['eski (5 dk önceki) konumla', { ...near, accuracy: 10, timestamp: fresh() - 5 * 60_000 }, 'LOCATION_STALE'],
+      ['zaman damgası olmadan', { ...near, accuracy: 10 }, 'LOCATION_STALE'],
+      ['gelecekteki zaman damgasıyla', { ...near, accuracy: 10, timestamp: fresh() + 10 * 60_000 }, 'LOCATION_FROM_FUTURE'],
+      ['sınır kenarında, belirsizlik dairesi taşarken', { latitude: OFFICE.latitude + 0.0012, longitude: OFFICE.longitude, accuracy: 30, timestamp: fresh() }, 'OUTSIDE_RADIUS'],
+      ['geçersiz koordinatla', { latitude: 999, longitude: 29, accuracy: 10, timestamp: fresh() }, 'LOCATION_INVALID'],
+    ];
+    for (const [label, loc, reason] of cases) {
+      const r = await punch(loc);
+      assert.equal(r.status, 403, `${label}: ${JSON.stringify(r.json)}`);
+      assert.equal(r.json.reason, reason, label);
+      ok(`REDDEDİLDİ: ${label} → ${reason}`);
+    }
+
+    // Sahte QR: koordinatlar saldırganın konumuna göre gömülmüş, token geçersiz
+    const forgedQR = await call(
+      'POST',
+      '/api/attendance/mobile-punch',
+      { wallToken: `PDKS:WALL:FAKE:GEO:1:${far.latitude}:${far.longitude}:5000`, location: { ...far, accuracy: 10, timestamp: fresh() } },
+      emp
+    );
+    assert.equal(forgedQR.status, 400);
+    assert.equal(forgedQR.json.reason, 'INVALID_WALL_QR');
+    // Doğru token + QR'a gömülü sahte koordinatlar => yine sunucu ayarı kullanılır
+    const forgedGeo = await call(
+      'POST',
+      '/api/attendance/mobile-punch',
+      { wallToken: `PDKS:WALL:${wallToken}:GEO:1:${far.latitude}:${far.longitude}:5000`, location: { ...far, accuracy: 10, timestamp: fresh() } },
+      emp
+    );
+    assert.equal(forgedGeo.status, 403);
+    assert.equal(forgedGeo.json.reason, 'OUTSIDE_RADIUS');
+    ok('Sahte/kopya QR reddediliyor; QR içine gömülü koordinatlar sunucuda yok sayılıyor');
+
+    // Başkası adına (IDOR)
+    const idor = await punch({ ...near, accuracy: 10, timestamp: fresh() }, { employeeId: 'EMP-1003' });
+    assert.equal(idor.status, 403);
+    ok('Başka personel adına mobil giriş (IDOR) reddediliyor');
+
+    // Kiosk: personel hesabı kiosk işlemi yapamaz
+    const kioskByEmp = await call('POST', '/api/scan', { employeeId: empId, method: 'kiosk_camera' }, emp);
+    assert.equal(kioskByEmp.status, 403);
+    ok('Personel hesabı kiosk uç noktasını (konumsuz yol) kullanamıyor');
+
+    // ---------- 6) Sync ile sahte kayıt / presence / rol ----------
+    const before = (await call('GET', '/api/records', undefined, admin)).json.records.length;
+    const fakeRec = {
+      id: 'REC-FAKE-1', employeeId: empId, employeeName: 'x', department: 'x', date: '2026-01-01',
+      type: 'check_in', timestamp: new Date().toISOString(), timeStr: '08:00:00', method: 'mobile_scanner',
+      status: 'on_time', lateMinutes: 0, geofenceVerified: true,
+    };
+    const mySnap = (await call('GET', '/api/db/sync?version=0', undefined, emp)).json.data;
+    await call('POST', '/api/db/sync', { updates: { records: [fakeRec, ...mySnap.records] } }, emp);
+    await call('POST', '/api/db/sync', { updates: { records: [fakeRec] } }, admin);
+    const me = mySnap.employees.find((e: any) => e.id === empId);
+    const myAcc = mySnap.accounts[0];
+    await call('POST', '/api/db/sync', {
+      updates: {
+        employees: [{ ...me, currentPresence: me.currentPresence === 'inside' ? 'break' : 'inside' }],
+        accounts: [{ ...myAcc, role: 'ik_yoneticisi', customPermissions: { isFullAdmin: true } }],
+      },
+    }, emp);
+    const after = (await call('GET', '/api/db/sync?version=0', undefined, admin)).json.data;
+    assert.equal(after.records.length, before, 'kayıt sayısı değişmemeli');
+    assert.ok(!after.records.some((r: any) => r.id === 'REC-FAKE-1'));
+    assert.equal(after.employees.find((e: any) => e.id === empId).currentPresence, me.currentPresence);
+    const accAfter = after.accounts.find((a: any) => a.id === myAcc.id);
+    assert.equal(accAfter.role, 'personel');
+    assert.ok(!accAfter.customPermissions?.isFullAdmin);
+    ok('Sync ile sahte giriş kaydı, presence değişikliği ve rol yükseltme engelleniyor (admin dahil sahte mobil kayıt yok)');
+
+    // ---------- 7) Kabul senaryosu ----------
+    if (me.currentPresence !== 'outside') {
+      // başlangıç durumunu "dışarıda"ya getir (sunucu doğrulamalı çıkış)
+      const pre = await punch({ ...near, accuracy: 15, timestamp: fresh() });
+      assert.equal(pre.status, 200, JSON.stringify(pre.json));
+      if (pre.json.newPresence !== 'outside') await punch({ ...near, accuracy: 15, timestamp: fresh() });
+    }
+    const good = await punch({ ...near, accuracy: 15, timestamp: fresh() });
+    assert.equal(good.status, 200, JSON.stringify(good.json));
+    assert.equal(good.json.action, 'check_in');
+    assert.equal(good.json.record.serverVerified, true);
+    assert.equal(good.json.record.geofenceVerified, true);
+    ok(`KABUL EDİLDİ: yarıçap içinde (${good.json.distanceMeters} m, ±15 m) → check_in, kayıt sunucuda doğrulandı`);
+
+    const out = await punch({ ...near, accuracy: 15, timestamp: fresh() });
+    assert.equal(out.json.action, 'check_out');
+    ok('Durum makinesi sunucuda: ikinci okutma → check_out');
+
+    // ---------- 7b) Dönen QR ----------
+    assert.equal((await call('GET', '/api/company/wall-qr/live', undefined, emp)).status, 403);
+    const rotOn = await call('POST', '/api/company/wall-qr', { enableRotatingQR: true }, admin);
+    assert.equal(rotOn.status, 200);
+    assert.equal(rotOn.json.data.rotatingSecret, undefined);
+    const snapAfterRot = (await call('GET', '/api/db/sync?version=0', undefined, admin)).json.data;
+    assert.equal(snapAfterRot.companyWallQR.rotatingSecret, undefined);
+    ok('Dönen QR açıldı; gizli anahtar hiçbir yanıtta istemciye gönderilmiyor, personel canlı kodu çekemiyor');
+
+    const inside = () => ({ ...near, accuracy: 15, timestamp: fresh() });
+    const staticTry = await punch(inside());
+    assert.equal(staticTry.status, 400);
+    assert.equal(staticTry.json.reason, 'ROTATING_QR_REQUIRED');
+    ok('Dönen QR açıkken basılı/sabit QR (fotoğrafı çekilmiş) reddediliyor → ROTATING_QR_REQUIRED');
+
+    const live = await call('GET', '/api/company/wall-qr/live', undefined, admin);
+    assert.equal(live.json.rotating, true);
+    const m = String(live.json.payload).match(/:T:(\d+):([A-Za-z0-9_-]+)$/)!;
+    const win = Number(m[1]);
+    const oldPayload = String(live.json.payload).replace(`:T:${win}:`, `:T:${win - 5}:`);
+    const expired = await call('POST', '/api/attendance/mobile-punch', { wallToken: oldPayload, location: inside() }, emp);
+    assert.equal(expired.status, 400);
+    assert.equal(expired.json.reason, 'INVALID_WALL_QR');
+    const forgedCode = String(live.json.payload).replace(/:[A-Za-z0-9_-]+$/, ':AAAAAAAAAAAAAAAA');
+    const forged = await call('POST', '/api/attendance/mobile-punch', { wallToken: forgedCode, location: inside() }, emp);
+    assert.equal(forged.status, 400);
+    ok('Eski pencereden kopyalanmış ya da uydurulmuş dönen kod reddediliyor');
+
+    const liveOk = await call('POST', '/api/attendance/mobile-punch', { wallToken: live.json.payload, scanMode: 'normal', location: inside() }, emp);
+    assert.equal(liveOk.status, 200, JSON.stringify(liveOk.json));
+    ok(`Ekrandaki canlı QR + yarıçap içi konum KABUL EDİLDİ (${liveOk.json.action})`);
+    const liveFar = await call('POST', '/api/attendance/mobile-punch', { wallToken: live.json.payload, location: { ...far, accuracy: 10, timestamp: fresh() } }, emp);
+    assert.equal(liveFar.status, 403);
+    ok('Canlı QR uzağa iletilse bile (WhatsApp vb.) konum kontrolü reddediyor');
+
+    // ---------- 8) Log ----------
+    const audit = await call('GET', '/api/attendance/location-audit', undefined, admin);
+    const rejected = audit.json.data.filter((e: any) => e.outcome === 'rejected');
+    assert.ok(rejected.length >= cases.length);
+    assert.equal((await call('GET', '/api/attendance/location-audit', undefined, emp)).status, 403);
+    ok(`Reddedilen ${rejected.length} deneme konum denetim günlüğüne yazıldı (yalnızca İK görebilir)`);
+
+    console.log(`\nKonum & güvenlik testleri\n${results.join('\n')}\n\n${passed} test geçti.`);
+  } finally {
+    server.kill('SIGTERM');
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+main().catch((err) => {
+  console.log(results.join('\n'));
+  console.error('\n✘ TEST BAŞARISIZ:', err?.message || err);
+  process.exit(1);
+});

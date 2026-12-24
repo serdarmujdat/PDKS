@@ -253,6 +253,33 @@ function setUserSessionToken(token?: string | null): void {
   } catch {}
 }
 
+// Attach the current session token to every same-origin /api request so the
+// server can authorize it (server enforces auth centrally).
+(function installApiAuthFetch() {
+  if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+  const w = window as any;
+  if (w.__pdksAuthFetchInstalled) return;
+  w.__pdksAuthFetchInstalled = true;
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    try {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(url, window.location.href);
+      if (parsed.origin === window.location.origin && parsed.pathname.startsWith('/api/')) {
+        const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+        const saToken = getSuperAdminToken();
+        const userToken = getUserSessionToken();
+        if (saToken && !headers.has('X-Super-Admin-Token')) headers.set('X-Super-Admin-Token', saToken);
+        if (userToken && !headers.has('X-PDKS-Session-Token')) headers.set('X-PDKS-Session-Token', userToken);
+        return originalFetch(input, { ...(init || {}), headers });
+      }
+    } catch {
+      // fall through to the original fetch
+    }
+    return originalFetch(input, init);
+  };
+})();
+
 export function getDefaultPermissionsForRole(
   role: UserRole,
   isShiftSupervisor?: boolean,
@@ -1114,6 +1141,7 @@ export async function syncWithServer(force = false): Promise<boolean> {
                 if (acc && acc.id) {
                   const localMatch = localMap.get(acc.id);
                   const mergedAcc: UserAccount = { ...acc };
+                  if (!mergedAcc.password && localMatch?.password) mergedAcc.password = localMatch.password;
                   const serverOrLocalArchived =
                     isArchivedAccount(mergedAcc) || (localMatch ? isArchivedAccount(localMatch) : false);
                   if (serverOrLocalArchived) {
@@ -3125,7 +3153,7 @@ export const pdksStorage = {
     }
     try {
       const parsed = JSON.parse(raw);
-      if (parsed.enableGeofence === undefined) parsed.enableGeofence = true;
+      if (parsed.enableGeofence !== false) parsed.enableGeofence = true;
       if (!parsed.radiusMeters) parsed.radiusMeters = 250;
       return parsed;
     } catch {
@@ -3353,8 +3381,11 @@ export const pdksStorage = {
       return { isWithinWorkplace: false, geofenceEnabled: true, distanceMeters: undefined, radiusMeters: config.radiusMeters || 250 };
     }
 
-    const targetLat = Number.isFinite(config.latitude) && Math.abs(config.latitude) > 0.001 ? config.latitude : 41.0082;
-    const targetLon = Number.isFinite(config.longitude) && Math.abs(config.longitude) > 0.001 ? config.longitude : 28.9784;
+    if (!Number.isFinite(config.latitude) || !Number.isFinite(config.longitude)) {
+      return { isWithinWorkplace: false, geofenceEnabled: true, distanceMeters: undefined, radiusMeters: config.radiusMeters || 250 };
+    }
+    const targetLat = config.latitude;
+    const targetLon = config.longitude;
     const allowedRadius = Math.max(10, Number(config.radiusMeters) || 250);
 
     const dist = calculateHaversineDistance(
@@ -3363,11 +3394,11 @@ export const pdksStorage = {
       targetLat,
       targetLon
     );
-    // Generous indoor buffer for mobile phone GPS inaccuracy (thick walls/roofs can cause ±60-150m drift)
-    const accuracyBuffer = Math.max(userCoords.accuracy || 60, 150);
-    const effectiveDistance = Math.max(0, dist - accuracyBuffer);
+    // Same rule as the server: the whole GPS uncertainty circle must lie within the radius.
+    const accuracy = Number(userCoords.accuracy);
+    const hasAccuracy = Number.isFinite(accuracy) && accuracy > 0;
     return {
-      isWithinWorkplace: effectiveDistance <= allowedRadius,
+      isWithinWorkplace: hasAccuracy && accuracy <= allowedRadius && dist + accuracy <= allowedRadius,
       geofenceEnabled: true,
       distanceMeters: dist,
       radiusMeters: allowedRadius,
@@ -3385,10 +3416,10 @@ export const pdksStorage = {
       companyName: sanitizeString(current.companyName || config.companyName, 100) || DEFAULT_COMPANY_NAME,
       branchName: sanitizeString(config.branchName, 100) || 'İşyeri',
       installationLocation: sanitizeString(config.installationLocation, 150) || 'Ana Giriş Turnikesi',
-      latitude: Number.isFinite(config.latitude) ? Math.max(-90, Math.min(90, config.latitude)) : 41.0082,
-      longitude: Number.isFinite(config.longitude) ? Math.max(-180, Math.min(180, config.longitude)) : 28.9784,
+      latitude: Number.isFinite(config.latitude) ? Math.max(-90, Math.min(90, config.latitude)) : (undefined as unknown as number),
+      longitude: Number.isFinite(config.longitude) ? Math.max(-180, Math.min(180, config.longitude)) : (undefined as unknown as number),
       radiusMeters: Math.max(10, Math.min(5000, Number(config.radiusMeters) || 250)),
-      enableGeofence: Boolean(config.enableGeofence),
+      enableGeofence: config.enableGeofence !== false,
     };
     localStorage.setItem(STORAGE_KEYS.COMPANY_WALL_QR, JSON.stringify(sanitized));
     window.dispatchEvent(new CustomEvent('pdks-wall-qr-updated', { detail: sanitized }));
@@ -3442,6 +3473,110 @@ export const pdksStorage = {
    * 3. Inside -> Scan (with 'Molaya Çık' mode selected) -> break_start (Molada)
    * 4. Break -> Scan (any mode) -> break_end (İçeride / Çalışıyor)
    */
+  /**
+   * Server-authoritative mobile punch (wall QR + GPS). The server verifies identity (session),
+   * the wall QR token and the location; the local state is refreshed from the server afterwards.
+   */
+  async submitMobilePunchToServer(params: {
+    scanMode: MobileScanMode;
+    scannedToken: string;
+    location?: { latitude: number; longitude: number; accuracy?: number; timestamp?: number } | null;
+  }): Promise<MobileScanResult> {
+    const now = new Date();
+    const fallback = (message: string, extra: Partial<MobileScanResult> = {}): MobileScanResult => {
+      const emp = this.getActiveUser()?.employeeId
+        ? this.getAllEmployeesIncludingArchived().find((e) => e.id === this.getActiveUser()?.employeeId)
+        : undefined;
+      return {
+        success: false,
+        message,
+        action: 'check_in',
+        previousPresence: emp?.currentPresence || 'outside',
+        newPresence: emp?.currentPresence || 'outside',
+        timestamp: now.toISOString(),
+        serverTime: now.toTimeString().split(' ')[0],
+        ...extra,
+      };
+    };
+    const device = this.getDeviceIdentity();
+    try {
+      const res = await fetch('/api/attendance/mobile-punch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scanMode: params.scanMode,
+          wallToken: params.scannedToken,
+          location: params.location || undefined,
+          deviceId: device.deviceId,
+          macAddress: device.macAddress,
+          deviceName: device.deviceName,
+          deviceFingerprint: device.fingerprint,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      await syncWithServer(true);
+      window.dispatchEvent(new CustomEvent('pdks-data-synced'));
+      if (!res.ok || !json?.success) {
+        return fallback(json?.message || 'İşlem sunucu tarafından reddedildi.', {
+          geofencePassed: json?.geofencePassed,
+          distanceMeters: json?.distanceMeters,
+          allowedRadiusMeters: json?.allowedRadiusMeters,
+          awaitingManagerApproval: json?.awaitingManagerApproval,
+          deviceApproval: json?.deviceApproval,
+        });
+      }
+      return {
+        success: true,
+        message: json.message,
+        action: json.action,
+        previousPresence: json.previousPresence,
+        newPresence: json.newPresence,
+        record: json.record,
+        employee: json.employee,
+        timestamp: json.timestamp,
+        serverTime: json.serverTime,
+        geofencePassed: json.geofencePassed,
+        distanceMeters: json.distanceMeters,
+        allowedRadiusMeters: json.allowedRadiusMeters,
+        userLocation: params.location
+          ? { latitude: params.location.latitude, longitude: params.location.longitude, accuracy: params.location.accuracy }
+          : undefined,
+      };
+    } catch {
+      return fallback('Sunucuya ulaşılamadı. Giriş/çıkış işlemi için internet bağlantısı gereklidir.');
+    }
+  },
+
+  /** Server-authoritative kiosk scan (personal employee QR on a fixed, operator-logged-in kiosk). */
+  async submitKioskScanToServer(params: {
+    employeeId: string;
+    forcedAction?: ActionType;
+    terminal: string;
+  }): Promise<{ success: boolean; message: string; record?: AttendanceRecord; employee?: Employee; action: ActionType }> {
+    try {
+      const res = await fetch('/api/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          employeeId: params.employeeId,
+          forcedAction: params.forcedAction,
+          method: 'kiosk_camera',
+          terminal: params.terminal,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      await syncWithServer(true);
+      window.dispatchEvent(new CustomEvent('pdks-data-synced'));
+      if (!res.ok || !json?.success) {
+        return { success: false, message: json?.message || 'İşlem reddedildi.', action: params.forcedAction || 'check_in' };
+      }
+      return { success: true, message: json.message, record: json.record, employee: json.employee, action: json.action };
+    } catch {
+      return { success: false, message: 'Sunucuya ulaşılamadı.', action: params.forcedAction || 'check_in' };
+    }
+  },
+
+  /** @deprecated Yalnızca istemci tarafı ön kontrol; kayıt oluşturmak için submitMobilePunchToServer kullanın. */
   processMobileScanWithState(params: {
     employeeId: string;
     scanMode: MobileScanMode;
@@ -4241,6 +4376,21 @@ export const pdksStorage = {
         if (res.ok && json?.success && !json?.isSuperAdmin && json?.token) {
           setSuperAdminToken(null);
           setUserSessionToken(json.token);
+          // Authenticated snapshot (passwords are no longer shipped to clients): refresh, then keep a
+          // local copy of this user's own verified password for the local session bootstrap below.
+          await syncWithServer(true);
+          try {
+            const accs = safeParseJson<UserAccount[]>(localStorage.getItem(STORAGE_KEYS.ACCOUNTS), []);
+            const idx = accs.findIndex((a) => a && a.id === json.user?.id);
+            if (idx >= 0) {
+              accs[idx] = { ...accs[idx], password: cleanPass };
+            } else if (json.user?.id) {
+              accs.push({ ...(json.user as UserAccount), password: cleanPass, isActive: true });
+            }
+            safeSetLocalStorage(STORAGE_KEYS.ACCOUNTS, JSON.stringify(accs));
+          } catch {
+            // ignore
+          }
         }
       } catch {
         // Fallback to local account verification below when offline
@@ -6831,27 +6981,28 @@ export const pdksStorage = {
         : [];
     localStorage.setItem(STORAGE_KEYS.RECORDS, JSON.stringify(nextRecords));
 
-    const saToken = getSuperAdminToken();
-    if (this.isSuperAdmin(active) && saToken && typeof fetch === 'function') {
-      try {
-        const res = await fetch('/api/super-admin/clear-logs', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Super-Admin-Token': saToken,
-          },
-          body: JSON.stringify({ mode, recordId }),
-        });
-        const json = await res.json().catch(() => null);
-        if (res.ok && json?.version) {
-          localDbVersion = json.version;
-          try { localStorage.setItem('pdks_db_version_v1', String(localDbVersion)); } catch {}
-        }
-      } catch {
-        pushToServer('records', nextRecords);
+    // Server-side deletion only (bulk sync never deletes attendance records)
+    try {
+      const res =
+        mode === 'single' && recordId
+          ? await fetch(`/api/records/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
+          : await fetch('/api/super-admin/clear-logs', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ mode, recordId }),
+            });
+      const json = await res.json().catch(() => null);
+      if (!res.ok) {
+        await syncWithServer(true);
+        return { success: false, message: json?.message || 'Log silme işlemi sunucu tarafından reddedildi.' };
       }
-    } else {
-      pushToServer('records', nextRecords);
+      if (json?.version) {
+        localDbVersion = json.version;
+        try { localStorage.setItem('pdks_db_version_v1', String(localDbVersion)); } catch {}
+      }
+    } catch {
+      await syncWithServer(true);
+      return { success: false, message: 'Sunucuya ulaşılamadı; loglar silinmedi.' };
     }
 
     window.dispatchEvent(new CustomEvent('pdks-data-synced'));
