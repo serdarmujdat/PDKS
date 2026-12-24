@@ -44,7 +44,7 @@ async function main() {
 
   // ---------- 2) Sunucuyu başlat ----------
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdks-test-'));
-  const server = spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
+  const startServer = () => spawn(process.execPath, ['--import', 'tsx', 'server.ts'], {
     env: {
       ...process.env,
       NODE_ENV: 'production',
@@ -57,10 +57,13 @@ async function main() {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
-  server.stdout.on('data', (b) => (serverLog += b));
-  server.stderr.on('data', (b) => (serverLog += b));
-
-  try {
+  let server = startServer();
+  const attachLog = () => {
+    server.stdout!.on('data', (b) => (serverLog += b));
+    server.stderr!.on('data', (b) => (serverLog += b));
+  };
+  attachLog();
+  const waitUp = async () => {
     for (let i = 0; i < 100; i++) {
       try {
         const r = await fetch(`${BASE}/api/health`);
@@ -71,6 +74,10 @@ async function main() {
       await new Promise((r) => setTimeout(r, 200));
       if (i === 99) throw new Error('Sunucu başlamadı:\n' + serverLog);
     }
+  };
+
+  try {
+    await waitUp();
 
     const call = async (method: string, url: string, body?: unknown, token?: string) => {
       const res = await fetch(`${BASE}${url}`, {
@@ -261,12 +268,92 @@ async function main() {
     assert.equal(liveFar.status, 403);
     ok('Canlı QR uzağa iletilse bile (WhatsApp vb.) konum kontrolü reddediyor');
 
+    // ---------- 7c) Selfie doğrulaması ----------
+    await call('POST', '/api/company/wall-qr', { enableRotatingQR: false, requireSelfie: true }, admin);
+    const fakeJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(4000, 7), Buffer.from([0xff, 0xd9])]);
+    const selfie = `data:image/jpeg;base64,${fakeJpeg.toString('base64')}`;
+    const noSelfie = await punch(inside());
+    assert.equal(noSelfie.status, 400);
+    assert.equal(noSelfie.json.reason, 'SELFIE_REQUIRED');
+    const badSelfie = await punch(inside(), { selfie: 'data:image/jpeg;base64,' + Buffer.from('<script>x</script>'.repeat(200)).toString('base64') });
+    assert.equal(badSelfie.json.reason, 'SELFIE_INVALID');
+    const hugeSelfie = await punch(inside(), {
+      selfie: `data:image/jpeg;base64,${Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(600 * 1024)]).toString('base64')}`,
+    });
+    assert.equal(hugeSelfie.json.reason, 'SELFIE_INVALID');
+    ok('Selfie zorunluyken selfie\'siz, sahte içerikli (JPEG olmayan) ve çok büyük fotoğraflar reddediliyor');
+
+    const farWithSelfie = await punch({ ...far, accuracy: 10, timestamp: fresh() }, { selfie });
+    assert.equal(farWithSelfie.status, 403);
+    const withSelfie = await punch(inside(), { selfie });
+    assert.equal(withSelfie.status, 200, JSON.stringify(withSelfie.json));
+    const selfieUrl = withSelfie.json.record.selfieUrl as string;
+    assert.match(selfieUrl, /^\/api\/selfies\/[A-Za-z0-9_-]+\.jpg$/);
+    ok('Selfie + yarıçap içi konum KABUL EDİLDİ; selfie tek başına konum kontrolünü aşmıyor');
+
+    const other = (await call('POST', '/api/auth/login', { username: 'personel3', password: '123456' })).json.token as string;
+    const getImg = async (token?: string) =>
+      (await fetch(`${BASE}${selfieUrl}`, { headers: token ? { 'X-PDKS-Session-Token': token } : {} })).status;
+    assert.equal(await getImg(), 401);
+    assert.equal(await getImg(other), 403);
+    assert.equal(await getImg(emp), 200);
+    assert.equal(await getImg(admin), 200);
+    assert.equal((await fetch(`${BASE}/api/selfies/..%2F..%2Fpdks-database.json`, { headers: { 'X-PDKS-Session-Token': admin } })).status, 400);
+    ok('Selfie\'yi yalnızca personelin kendisi ve yetkili yönetici görebiliyor (kimliksiz 401, başka personel 403, path traversal 400)');
+
+    const forgeSelfie = await call('POST', '/api/db/sync', { updates: { records: [{ ...withSelfie.json.record, selfieUrl: '/api/selfies/x.jpg' }] } }, admin);
+    assert.equal(forgeSelfie.status, 200);
+    const recAfter = (await call('GET', '/api/records', undefined, admin)).json.records.find((r: any) => r.id === withSelfie.json.record.id);
+    assert.equal(recAfter.selfieUrl, selfieUrl);
+    ok('Kayda bağlı selfie sync ile değiştirilemiyor');
+
     // ---------- 8) Log ----------
     const audit = await call('GET', '/api/attendance/location-audit', undefined, admin);
     const rejected = audit.json.data.filter((e: any) => e.outcome === 'rejected');
     assert.ok(rejected.length >= cases.length);
     assert.equal((await call('GET', '/api/attendance/location-audit', undefined, emp)).status, 403);
     ok(`Reddedilen ${rejected.length} deneme konum denetim günlüğüne yazıldı (yalnızca İK görebilir)`);
+
+    // ---------- 8b) KVKK onayı ----------
+    assert.equal((await call('GET', '/api/kvkk/status')).status, 401);
+    assert.equal((await call('GET', '/api/kvkk/status', undefined, emp)).json.acknowledged, false);
+    assert.equal((await call('POST', '/api/kvkk/ack', {}, emp)).status, 200);
+    assert.equal((await call('GET', '/api/kvkk/status', undefined, emp)).json.acknowledged, true);
+    assert.equal((await call('GET', '/api/kvkk/acks', undefined, emp)).status, 403);
+    const acks = (await call('GET', '/api/kvkk/acks', undefined, admin)).json.data;
+    assert.equal(acks.filter((x: any) => x.username === 'personel1').length, 1);
+    const empSnap2 = (await call('GET', '/api/db/sync', undefined, emp)).json;
+    assert.ok(!JSON.stringify(empSnap2).includes('kvkkAcks'));
+    ok('KVKK aydınlatma onayı sunucuda bir kez kaydediliyor; listeyi yalnızca yönetici görüyor');
+
+    // ---------- 9) Selfie saklama süresi (90 gün) ----------
+    const selfieFile = path.join(dataDir, 'selfies', path.basename(selfieUrl));
+    assert.ok(fs.existsSync(selfieFile));
+    const orphan = path.join(dataDir, 'selfies', 'REC-orphan.jpg');
+    fs.writeFileSync(orphan, fakeJpeg);
+    const old = new Date(Date.now() - 100 * 24 * 3600 * 1000);
+    fs.utimesSync(orphan, old, old);
+    const freshFile = path.join(dataDir, 'selfies', 'REC-fresh.jpg');
+    fs.writeFileSync(freshFile, fakeJpeg);
+    server.kill('SIGTERM');
+    await new Promise((r) => server.once('exit', r));
+    const dbFile = path.join(dataDir, 'pdks-database.json');
+    const db = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+    const target = db.records.find((r: any) => r.id === withSelfie.json.record.id);
+    target.timestamp = old.toISOString();
+    fs.writeFileSync(dbFile, JSON.stringify(db));
+    server = startServer();
+    attachLog();
+    await waitUp();
+    assert.ok(!fs.existsSync(selfieFile), '90 günlük selfie silinmedi');
+    assert.ok(!fs.existsSync(orphan), 'eski sahipsiz dosya silinmedi');
+    assert.ok(fs.existsSync(freshFile), 'yeni dosya yanlışlıkla silindi');
+    const admin2 = (await call('POST', '/api/auth/login', { username: 'admin', password: ADMIN_PASS })).json.token as string;
+    const aged = (await call('GET', '/api/records', undefined, admin2)).json.records.find((r: any) => r.id === withSelfie.json.record.id);
+    assert.ok(aged, 'kayıt silinmemeli');
+    assert.equal(aged.selfieUrl, undefined);
+    assert.ok(aged.selfieDeletedAt);
+    ok('90 günden eski selfie dosyası otomatik silindi; giriş/çıkış kaydı korunuyor, yeni selfie\'lere dokunulmuyor');
 
     console.log(`\nKonum & güvenlik testleri\n${results.join('\n')}\n\n${passed} test geçti.`);
   } finally {

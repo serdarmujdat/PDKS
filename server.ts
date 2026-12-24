@@ -694,6 +694,38 @@ const DATA_DIR = process.env.PDKS_DATA_DIR ? path.resolve(process.env.PDKS_DATA_
 const DB_FILE = path.join(DATA_DIR, 'pdks-database.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'system-settings.json');
 const AVATARS_DIR = path.join(DATA_DIR, 'avatars');
+const SELFIES_DIR = path.join(DATA_DIR, 'selfies');
+const MAX_SELFIE_BYTES = 400 * 1024;
+
+/**
+ * Validates a selfie data URL (JPEG/PNG only, size-limited, magic bytes checked).
+ * Returns the decoded image or an error reason.
+ */
+function decodeSelfieServer(raw: unknown): { ok: true; buf: Buffer; ext: 'jpg' | 'png' } | { ok: false; reason: string } {
+  if (typeof raw !== 'string' || !raw) return { ok: false, reason: 'SELFIE_REQUIRED' };
+  const m = raw.match(/^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) return { ok: false, reason: 'SELFIE_INVALID' };
+  const buf = Buffer.from(m[2], 'base64');
+  if (buf.length < 2000 || buf.length > MAX_SELFIE_BYTES) return { ok: false, reason: 'SELFIE_INVALID' };
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  if (m[1] === 'jpeg' && isJpeg) return { ok: true, buf, ext: 'jpg' };
+  if (m[1] === 'png' && isPng) return { ok: true, buf, ext: 'png' };
+  return { ok: false, reason: 'SELFIE_INVALID' };
+}
+
+function saveSelfieServer(recordId: string, img: { buf: Buffer; ext: string }): string | undefined {
+  try {
+    if (!fs.existsSync(SELFIES_DIR)) fs.mkdirSync(SELFIES_DIR, { recursive: true });
+    const safeId = recordId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const filename = `${safeId}.${img.ext}`;
+    fs.writeFileSync(path.join(SELFIES_DIR, filename), img.buf);
+    return `/api/selfies/${filename}`;
+  } catch (err) {
+    console.error('Selfie could not be saved:', err);
+    return undefined;
+  }
+}
 const AVATARS_MANIFEST_FILE = path.join(DATA_DIR, 'avatars-manifest.json');
 const WALL_QR_STATIC_FILE = path.join(__dirname, 'company-wall-qr.json');
 
@@ -859,6 +891,27 @@ app.get('/api/avatars/:filename', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, message: 'Profil fotoğrafı bulunamadı.' });
   }
   res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  return res.sendFile(fullPath);
+});
+
+// Selfies are personal data: only HR/approvers or the employee themself may view them.
+app.get('/api/selfies/:filename', (req: Request, res: Response) => {
+  const rawName = path.basename(String(req.params.filename || ''));
+  if (!/^[a-zA-Z0-9_-]+\.(png|jpg)$/i.test(rawName)) {
+    return res.status(400).json({ success: false, message: 'Geçersiz dosya adı.' });
+  }
+  const actor = resolveActorServer(req);
+  const url = `/api/selfies/${rawName}`;
+  const rec = dbState.records.find((r) => r.selfieUrl === url);
+  if (!rec) return res.status(404).json({ success: false, message: 'Selfie bulunamadı.' });
+  const canView =
+    actor.isSuperAdmin ||
+    Boolean(actor.perms.isFullAdmin || actor.perms.canApprove || actor.perms.canEdit) ||
+    (actor.account?.employeeId && actor.account.employeeId === rec.employeeId);
+  if (!canView) return res.status(403).json({ success: false, message: 'Bu selfie için yetkiniz yok.' });
+  const fullPath = path.join(SELFIES_DIR, rawName);
+  if (!fs.existsSync(fullPath)) return res.status(404).json({ success: false, message: 'Selfie bulunamadı.' });
+  res.setHeader('Cache-Control', 'private, no-store');
   return res.sendFile(fullPath);
 });
 
@@ -1237,6 +1290,7 @@ function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>)
     }),
   };
   delete (snap as any).locationAuditLog;
+  delete (snap as any).kvkkAcks;
   if (!actor.isSuperAdmin && !actor.perms.isFullAdmin && !actor.perms.canManageDevices) {
     snap.kioskLockPassword = '';
   }
@@ -1463,7 +1517,7 @@ function mergeRecordsFromSyncServer(incoming: unknown, actor: ApiActor): Attenda
       // Only annotations may change on server-verified punches
       result.push({ ...cur, note: inc.note, status: inc.status ?? cur.status, lateMinutes: inc.lateMinutes ?? cur.lateMinutes });
     } else {
-      result.push({ ...cur, ...inc, serverVerified: undefined });
+      result.push({ ...cur, ...inc, serverVerified: undefined, selfieUrl: cur.selfieUrl });
     }
   }
   if (canCreate) {
@@ -1473,6 +1527,7 @@ function mergeRecordsFromSyncServer(incoming: unknown, actor: ApiActor): Attenda
       result.unshift({
         ...inc,
         serverVerified: undefined,
+        selfieUrl: undefined,
         geofenceVerified: false,
         note: inc.note || `Manuel kayıt (${actor.actorName})`,
       });
@@ -1536,6 +1591,7 @@ function normalizeWallQRConfigServer(cfg: any): CompanyWallQRConfig {
   const rad = Number(cfg?.radiusMeters);
   base.radiusMeters = Number.isFinite(rad) && rad > 0 ? Math.max(10, Math.min(5000, Math.round(rad))) : 250;
   base.enableRotatingQR = cfg?.enableRotatingQR === true;
+  base.requireSelfie = cfg?.requireSelfie === true;
   base.rotatingSecret =
     typeof cfg?.rotatingSecret === 'string' && cfg.rotatingSecret.length >= 32
       ? cfg.rotatingSecret
@@ -2145,6 +2201,7 @@ function handleAttendanceScan(req: Request, res: Response, forceMobile = false) 
   let emp: Employee | undefined;
   let terminal = typeof body.terminal === 'string' && body.terminal.trim() ? body.terminal.trim().slice(0, 120) : 'Terminal';
   let geoResult: GeofenceResult | undefined;
+  let selfieImage: { buf: Buffer; ext: 'jpg' | 'png' } | undefined;
 
   if (method === 'mobile_scanner') {
     const ownEmployeeId = actor.account?.employeeId;
@@ -2170,6 +2227,31 @@ function handleAttendanceScan(req: Request, res: Response, forceMobile = false) 
       return res.status(400).json({ success: false, reason: wallCheck, message: WALL_QR_MESSAGES[wallCheck] });
     }
     geoResult = verifyGeofence(dbState.companyWallQR, body.location);
+    if (body.selfie !== undefined || dbState.companyWallQR?.requireSelfie) {
+      const decoded = decodeSelfieServer(body.selfie);
+      if (!decoded.ok) {
+        if (dbState.companyWallQR?.requireSelfie || decoded.reason === 'SELFIE_INVALID') {
+          appendLocationAuditServer({
+            employeeId: ownEmployeeId,
+            employeeName: emp?.fullName,
+            outcome: 'rejected',
+            reason: decoded.reason,
+            method,
+            ip,
+          });
+          return res.status(400).json({
+            success: false,
+            reason: decoded.reason,
+            message:
+              decoded.reason === 'SELFIE_REQUIRED'
+                ? 'Bu işyerinde giriş/çıkış için selfie zorunludur. Lütfen ön kamerayla fotoğrafınızı çekin.'
+                : 'Selfie geçersiz veya çok büyük. Lütfen tekrar çekin.',
+          });
+        }
+      } else {
+        selfieImage = decoded;
+      }
+    }
   } else if (method === 'kiosk_camera') {
     if (!isKioskOperatorServer(actor)) {
       return res.status(403).json({
@@ -2496,6 +2578,12 @@ function handleAttendanceScan(req: Request, res: Response, forceMobile = false) 
       : {}),
   };
 
+  if (selfieImage) {
+    // Saved only for accepted punches (after location, QR and device checks passed)
+    const selfieUrl = saveSelfieServer(record.id, selfieImage);
+    if (selfieUrl) record.selfieUrl = selfieUrl;
+  }
+
   dbState.records.unshift(record);
 
   // Add system notification for late/early or normal punch
@@ -2534,6 +2622,44 @@ app.post('/api/scan', (req: Request, res: Response) => handleAttendanceScan(req,
 app.post('/api/attendance/mobile-punch', (req: Request, res: Response) => handleAttendanceScan(req, res, true));
 
 // Location audit log (rejected / accepted punches) — HR only
+// ---------- KVKK aydınlatma metni onayı ----------
+const KVKK_NOTICE_VERSION = 'v1';
+app.get('/api/kvkk/status', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated) return res.status(401).json({ success: false });
+  const key = actor.isSuperAdmin ? '__super_admin__' : actor.account?.id;
+  const ack = ((dbState as any).kvkkAcks || []).find((a: any) => a.accountId === key && a.version === KVKK_NOTICE_VERSION);
+  return res.json({ success: true, version: KVKK_NOTICE_VERSION, acknowledged: Boolean(ack), acknowledgedAt: ack?.at || null });
+});
+app.post('/api/kvkk/ack', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated) return res.status(401).json({ success: false });
+  const key = actor.isSuperAdmin ? '__super_admin__' : actor.account?.id;
+  const list: any[] = ((dbState as any).kvkkAcks = (dbState as any).kvkkAcks || []);
+  let ack = list.find((a) => a.accountId === key && a.version === KVKK_NOTICE_VERSION);
+  if (!ack) {
+    ack = {
+      accountId: key,
+      username: actor.account?.username || actor.actorName,
+      employeeId: actor.account?.employeeId || null,
+      version: KVKK_NOTICE_VERSION,
+      at: new Date().toISOString(),
+      ip: req.ip,
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
+    };
+    list.push(ack);
+    saveDatabase(dbState);
+  }
+  return res.json({ success: true, acknowledgedAt: ack.at });
+});
+app.get('/api/kvkk/acks', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {
+    return res.status(403).json({ success: false, message: 'Yetkisiz.' });
+  }
+  return res.json({ success: true, version: KVKK_NOTICE_VERSION, data: (dbState as any).kvkkAcks || [] });
+});
+
 app.get('/api/attendance/location-audit', (req: Request, res: Response) => {
   const actor = resolveActorServer(req);
   if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {
@@ -2987,13 +3113,19 @@ app.post('/api/records', (req: Request, res: Response) => {
       // Server-verified punches keep their time/type/location; only annotations may change
       dbState.records[idx] = { ...dbState.records[idx], note: record.note, status: record.status ?? dbState.records[idx].status };
     } else {
-      dbState.records[idx] = { ...record, method: 'manual_admin', serverVerified: undefined };
+      dbState.records[idx] = {
+        ...record,
+        method: 'manual_admin',
+        serverVerified: undefined,
+        selfieUrl: dbState.records[idx].selfieUrl,
+      };
     }
   } else {
     dbState.records.unshift({
       ...record,
       method: 'manual_admin',
       serverVerified: undefined,
+      selfieUrl: undefined,
       geofenceVerified: false,
       note: record.note || `Manuel kayıt (${recActor.actorName})`,
     });
@@ -3480,6 +3612,7 @@ app.post('/api/company/wall-qr', (req: Request, res: Response) => {
       rotatingSecret: dbState.companyWallQR.rotatingSecret,
       enableRotatingQR:
         typeof body.enableRotatingQR === 'boolean' ? body.enableRotatingQR : dbState.companyWallQR.enableRotatingQR,
+      requireSelfie: typeof body.requireSelfie === 'boolean' ? body.requireSelfie : dbState.companyWallQR.requireSelfie,
       companyName: preservedCompanyName,
       latitude: body.latitude !== undefined ? body.latitude : dbState.companyWallQR.latitude,
       longitude: body.longitude !== undefined ? body.longitude : dbState.companyWallQR.longitude,
@@ -4953,6 +5086,58 @@ if (isDev) {
     res.sendFile(path.join(distPath, 'index.html'));
   });
 }
+
+// ---------- Selfie retention (KVKK): delete selfies older than SELFIE_RETENTION_DAYS (default 90) ----------
+const SELFIE_RETENTION_DAYS = (() => {
+  const n = Number(process.env.SELFIE_RETENTION_DAYS);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : 90;
+})();
+
+export function purgeExpiredSelfiesServer(nowMs: number = Date.now()): { deletedFiles: number; clearedRecords: number } {
+  const cutoff = nowMs - SELFIE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  let deletedFiles = 0;
+  let clearedRecords = 0;
+  const referenced = new Set<string>();
+  for (const r of dbState.records || []) {
+    if (!r.selfieUrl) continue;
+    const ts = Date.parse(r.timestamp);
+    const file = path.basename(r.selfieUrl);
+    if (Number.isFinite(ts) && ts < cutoff) {
+      try {
+        const fp = path.join(SELFIES_DIR, file);
+        if (fs.existsSync(fp)) { fs.unlinkSync(fp); deletedFiles++; }
+      } catch (e) { console.warn('[selfie-retention] silinemedi:', file, e); continue; }
+      delete (r as any).selfieUrl;
+      (r as any).selfieDeletedAt = new Date(nowMs).toISOString();
+      clearedRecords++;
+    } else {
+      referenced.add(file);
+    }
+  }
+  // Orphan files (no record) older than the cutoff
+  try {
+    if (fs.existsSync(SELFIES_DIR)) {
+      for (const f of fs.readdirSync(SELFIES_DIR)) {
+        if (referenced.has(f)) continue;
+        const fp = path.join(SELFIES_DIR, f);
+        try {
+          if (fs.statSync(fp).mtimeMs < cutoff) { fs.unlinkSync(fp); deletedFiles++; }
+        } catch {}
+      }
+    }
+  } catch {}
+  if (clearedRecords > 0) {
+    saveDatabase(dbState);
+    broadcastUpdate('selfie_retention', 'records');
+  }
+  if (deletedFiles || clearedRecords) {
+    console.log(`[selfie-retention] ${SELFIE_RETENTION_DAYS} günden eski ${deletedFiles} selfie silindi, ${clearedRecords} kayıt güncellendi.`);
+  }
+  return { deletedFiles, clearedRecords };
+}
+
+try { purgeExpiredSelfiesServer(); } catch (e) { console.warn('[selfie-retention]', e); }
+setInterval(() => { try { purgeExpiredSelfiesServer(); } catch (e) { console.warn('[selfie-retention]', e); } }, 6 * 60 * 60 * 1000).unref();
 
 // Start Server
 app.listen(PORT, '0.0.0.0', () => {
