@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { csvRow } from '../utils/csvSafe';
 import { Award, TrendingUp, ShieldCheck, Flame, Download, Coffee, Search } from 'lucide-react';
 import { EmployeePerformanceMetric } from '../types/pdks';
 import { pdksStorage } from '../services/storage';
@@ -96,7 +97,7 @@ export const PerformanceDashboard: React.FC = () => {
 
     const csvContent =
       'data:text/csv;charset=utf-8,\uFEFF' +
-      [headers.join(';'), ...rows.map((row) => row.join(';'))].join('\n');
+      [headers.join(';'), ...rows.map((row) => csvRow(row))].join('\n');
 
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');

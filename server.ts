@@ -699,8 +699,19 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     const fullView = actor ? canSeeOthersPersonalDataServer(actor) : false;
     const ownEmpId = actor?.account?.employeeId;
     const ownAccId = actor?.account?.id;
+    const canSeeWallToken = Boolean(
+      actor && (actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)
+    );
     const replacer = function (key: string, value: any) {
       const v = stripAccountPasswordsReplacer(key, value);
+      if (!canSeeWallToken && v && typeof v === 'object' && !Array.isArray(v) && 'qrPayload' in v && 'radiusMeters' in v) {
+        // The wall QR secret token must be scanned on site, not read from the API.
+        const copy: any = { ...v };
+        delete copy.token;
+        delete copy.qrPayload;
+        delete copy.rotatingSecret;
+        return copy;
+      }
       if (fullView || !v || typeof v !== 'object' || Array.isArray(v)) return v;
       if ('fullName' in v && ('qrToken' in v || 'tcNo' in v) && v.id !== ownEmpId) {
         const copy: any = { ...v };
@@ -1388,9 +1399,10 @@ function broadcastUpdate(reason: string, collection?: string) {
   dbState.isSeedDefault = false;
   saveDatabase(dbState);
 
+  // The SSE stream is public (login screen listens too): send no names / usernames, only the collection.
+  void reason;
   const payload = JSON.stringify({
     type: 'pdks-update',
-    reason,
     collection,
     version: dbState.version,
     timestamp: dbState.lastUpdated,
@@ -1461,6 +1473,8 @@ function canDecideForEmployeeServer(actor: ReturnType<typeof resolveActorServer>
   if (!actor.isAuthenticated) return false;
   if (actor.isSuperAdmin || actor.perms.isFullAdmin) return true;
   if (!actor.perms.canApprove) return false;
+  // Nobody below full admin decides on their own request.
+  if (actor.account?.employeeId && actor.account.employeeId === employeeId) return false;
   const team = getSupervisorTeamIdsServer(actor);
   return team ? team.has(employeeId) : true;
 }
@@ -1670,7 +1684,38 @@ const SYNC_PROTECTED_EMPLOYEE_FIELDS: Array<keyof Employee> = [
   'registeredDeviceFingerprint',
   'registeredDeviceName',
   'registeredDeviceAt',
+  // HR-owned identity / entitlement data: never self-editable through sync
+  'tcNo',
+  'fullName',
+  'title',
+  'startDate',
+  'annualLeaveEntitlement',
+  'annualLeaveBalance',
+  // Profile photo goes through the approval workflow (pendingAvatar → HR approval)
+  'avatar',
+  'avatarStatus',
+  'isHiddenSuperAdmin',
+  'lastLoginDeviceId',
+  'lastLoginMacAddress',
+  'lastLoginDeviceName',
+  'lastLoginAt',
 ];
+
+// Decision fields of requests (leave / overtime / device approval) that only an approver may set.
+const REQUEST_DECISION_FIELDS = [
+  'status', 'approvedAt', 'approvedBy', 'reviewedAt', 'reviewedBy', 'rejectionReason', 'rejectedAt', 'rejectedBy',
+];
+/** A request created or edited by its owner: always pending (or own cancellation), never self-approved. */
+function sanitizeOwnRequestServer<T extends Record<string, any>>(item: T, existing?: T): T {
+  const next: any = { ...item };
+  for (const f of REQUEST_DECISION_FIELDS) {
+    if (existing) next[f] = existing[f];
+    else delete next[f];
+  }
+  if (!existing) next.status = 'pending';
+  else if (item.status === 'cancelled' && existing.status === 'pending') next.status = 'cancelled';
+  return next as T;
+}
 
 function upsertOwnItemsServer<T extends { id: string; employeeId?: string }>(
   current: T[],
@@ -1684,9 +1729,9 @@ function upsertOwnItemsServer<T extends { id: string; employeeId?: string }>(
     const idx = next.findIndex((c) => c.id === item.id);
     if (idx >= 0) {
       if (next[idx].employeeId !== ownEmployeeId) continue;
-      next[idx] = { ...next[idx], ...item };
+      next[idx] = sanitizeOwnRequestServer({ ...next[idx], ...item } as any, next[idx] as any);
     } else {
-      next.unshift(item);
+      next.unshift(sanitizeOwnRequestServer(item as any));
     }
   }
   return next;
@@ -1910,8 +1955,28 @@ app.post('/api/db/sync', (req: Request, res: Response) => {
         case 'leaves':
         case 'overtime':
         case 'deviceApprovals':
-          if (can('canApprove') || can('canEdit')) {
+          if (actor.isSuperAdmin || can('isFullAdmin') || can('canEdit')) {
             (dbState as any)[key] = Array.isArray(value) ? filterVisibleItems(value) : (dbState as any)[key];
+          } else if (can('canApprove') && Array.isArray(value)) {
+            // Approvers (e.g. unit managers) may update their team's requests only; nothing is deleted,
+            // and their own requests stay subject to the owner rules (no self-approval).
+            const team = getSupervisorTeamIdsServer(actor);
+            const cur: any[] = [...((dbState as any)[key] || [])];
+            for (const item of filterVisibleItems(value as any[])) {
+              if (!item || !item.id || !item.employeeId) continue;
+              const idx = cur.findIndex((c) => c.id === item.id);
+              if (item.employeeId === ownEmpId) {
+                if (idx >= 0 && cur[idx].employeeId !== ownEmpId) continue;
+                cur[idx >= 0 ? idx : cur.length] = sanitizeOwnRequestServer({ ...(cur[idx] || {}), ...item }, idx >= 0 ? cur[idx] : undefined);
+                continue;
+              }
+              if (team && !team.has(item.employeeId)) continue;
+              if (idx >= 0) {
+                if (team && !team.has(cur[idx].employeeId)) continue;
+                cur[idx] = { ...cur[idx], ...item };
+              } else cur.unshift(item);
+            }
+            (dbState as any)[key] = cur;
           } else {
             (dbState as any)[key] = upsertOwnItemsServer((dbState as any)[key] || [], value, ownEmpId);
           }
@@ -3507,11 +3572,19 @@ app.post('/api/leaves', (req: Request, res: Response) => {
     return res.status(400).json({ success: false, message: 'Geçersiz izin talebi.' });
   }
   const leaveActor = resolveActorServer(req);
-  if (isPlainEmployeeActorServer(leaveActor) && leave.employeeId !== leaveActor.account?.employeeId) {
+  if (!canDecideForEmployeeServer(leaveActor, leave.employeeId) && leave.employeeId !== leaveActor.account?.employeeId) {
     return res.status(403).json({ success: false, message: 'Başka bir personel adına izin talebi oluşturamazsınız.' });
   }
   const id = leave.id || `LR-${Date.now().toString().slice(-4)}`;
-  const item: LeaveRequest = { ...leave, id };
+  const leaveExisting = dbState.leaves.find((l) => l.id === id);
+  if (leaveExisting && !canDecideForEmployeeServer(leaveActor, leaveExisting.employeeId) && leaveExisting.employeeId !== leaveActor.account?.employeeId) {
+    return res.status(403).json({ success: false, message: 'Bu izin talebini değiştirme yetkiniz yok.' });
+  }
+  const isOwnLeave = leave.employeeId === leaveActor.account?.employeeId;
+  const item: LeaveRequest =
+    isOwnLeave || !canDecideForEmployeeServer(leaveActor, leave.employeeId)
+      ? sanitizeOwnRequestServer({ ...leave, id }, leaveExisting)
+      : { ...leave, id, status: leave.status || 'pending' };
   const idx = dbState.leaves.findIndex((l) => l.id === id);
   if (idx >= 0) {
     dbState.leaves[idx] = item;
@@ -3812,11 +3885,18 @@ app.post('/api/overtime', (req: Request, res: Response) => {
     return res.status(400).json({ success: false, message: 'Geçersiz mesai talebi.' });
   }
   const otActor = resolveActorServer(req);
-  if (isPlainEmployeeActorServer(otActor) && ot.employeeId !== otActor.account?.employeeId) {
+  if (!canDecideForEmployeeServer(otActor, ot.employeeId) && ot.employeeId !== otActor.account?.employeeId) {
     return res.status(403).json({ success: false, message: 'Başka bir personel adına mesai talebi oluşturamazsınız.' });
   }
   const id = ot.id || `OT-${Date.now().toString().slice(-4)}`;
-  const item: OvertimeRequest = { ...ot, id };
+  const otExisting = dbState.overtime.find((o) => o.id === id);
+  if (otExisting && !canDecideForEmployeeServer(otActor, otExisting.employeeId) && otExisting.employeeId !== otActor.account?.employeeId) {
+    return res.status(403).json({ success: false, message: 'Bu mesai talebini değiştirme yetkiniz yok.' });
+  }
+  const item: OvertimeRequest =
+    ot.employeeId === otActor.account?.employeeId || !canDecideForEmployeeServer(otActor, ot.employeeId)
+      ? sanitizeOwnRequestServer({ ...ot, id }, otExisting)
+      : { ...ot, id, status: ot.status || 'pending' };
   const idx = dbState.overtime.findIndex((o) => o.id === id);
   if (idx >= 0) {
     dbState.overtime[idx] = item;

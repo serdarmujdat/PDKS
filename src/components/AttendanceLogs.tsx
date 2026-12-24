@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { csvRow } from '../utils/csvSafe';
 import { Download, Search, Plus, ArrowDownRight, ArrowUpRight, Coffee, ShieldAlert, Smartphone, X, Trash2 } from 'lucide-react';
 import { AttendanceRecord, Employee, ActionType } from '../types/pdks';
 import { pdksStorage, getTodayString } from '../services/storage';
@@ -163,7 +164,7 @@ export const AttendanceLogs: React.FC = () => {
       [
         `Kurum / Şirket;${companyName};Tarih;${getTodayString()}`,
         headers.join(';'),
-        ...rows.map((row) => row.join(';')),
+        ...rows.map((row) => csvRow(row)),
       ].join('\n');
 
     const encodedUri = encodeURI(csvContent);
