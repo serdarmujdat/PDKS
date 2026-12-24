@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { Employee, Department, Shift, UserAccount } from '../types/pdks';
 import { pdksStorage, slugifyNameToUsername, getTodayString } from '../services/storage';
+import { generateTempPassword } from '../utils/passwordPolicy';
 
 interface ExcelEmployeeImportModalProps {
   isOpen: boolean;
@@ -52,6 +53,8 @@ export const ExcelEmployeeImportModal: React.FC<ExcelEmployeeImportModalProps> =
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [createAccounts, setCreateAccounts] = useState(true);
+  // One rule-compliant temporary password for this import batch (everyone must change it at first login)
+  const [batchTempPassword] = useState(() => generateTempPassword());
   const [defaultShiftId, setDefaultShiftId] = useState<string>(shifts[0]?.id || 'SHIFT-1');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -286,7 +289,7 @@ export const ExcelEmployeeImportModal: React.FC<ExcelEmployeeImportModalProps> =
           id: `ACC-${Date.now().toString().slice(-5)}-${i}`,
           employeeId: empId,
           username: cleanUsername,
-          password: '123456',
+          password: batchTempPassword,
           role: 'personel',
           name: row.fullName,
           title: row.title,
@@ -436,7 +439,7 @@ export const ExcelEmployeeImportModal: React.FC<ExcelEmployeeImportModalProps> =
                   </span>
                 </label>
                 <p className="text-[11px] text-slate-500 mt-1 pl-6">
-                  Her çalışan için isimden kullanıcı adı ve varsayılan başlangıç şifresi (<strong>123456</strong>) tanımlanır.
+                  Her çalışan için isimden kullanıcı adı ve geçici başlangıç şifresi (<strong className="font-mono">{batchTempPassword}</strong>) tanımlanır. Bu şifreyi not alıp personele iletin; herkes ilk girişte kendi şifresini belirlemek zorundadır.
                 </p>
               </div>
 

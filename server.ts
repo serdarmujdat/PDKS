@@ -14,6 +14,7 @@ import type { PDKSDatabase } from './src/db/defaultData.ts';
 import { isGeofenceConfigured, verifyGeofence } from './src/utils/geofence.ts';
 import { buildRotatingPayload, parseRotatingPart, verifyRotatingCode } from './src/utils/rotatingQR.ts';
 import type { GeofenceResult } from './src/utils/geofence.ts';
+import { validatePassword } from './src/utils/passwordPolicy.ts';
 import type {
   ActionType,
   AppPageKey,
@@ -1644,7 +1645,8 @@ function mergeAccountsFromSyncServer(incoming: unknown, actor: ApiActor): UserAc
         !isPasswordHashServer(copy.password) &&
         Number.isFinite(incomingAt) &&
         incomingAt <= Date.now() + 5 * 60 * 1000 &&
-        (!Number.isFinite(existingAt) || incomingAt > existingAt);
+        (!Number.isFinite(existingAt) || incomingAt > existingAt) &&
+        validatePassword(copy.password.trim(), { username: existing.username }).ok;
       if (!isExplicitNewerChange) {
         copy.password = existing.password;
         (copy as any).passwordChangedAt = (existing as any).passwordChangedAt;
@@ -1661,9 +1663,13 @@ function mergeAccountsFromSyncServer(incoming: unknown, actor: ApiActor): UserAc
       }
       // A new account's password was chosen by an admin: the owner changes it at first login
       (copy as any).mustChangePassword = true;
+      if (!validatePassword(String(copy.password || '').trim(), { username: copy.username }).ok) {
+        console.warn(`[security] @${copy.username}: şifre kurallarına uymayan yeni hesap reddedildi.`);
+        return null as unknown as UserAccount;
+      }
     }
     return copy;
-  });
+  }).filter((a) => a !== null);
   if (canManage) return mergePreservingServerArchivedAccounts(sanitized);
   // Non-managers may only touch their own account, and never privilege/identity fields
   const ownId = actor.account?.id;
@@ -4009,6 +4015,10 @@ app.post('/api/accounts', (req: Request, res: Response) => {
   if (isHiddenSuperAdminItem(acc)) {
     return res.status(403).json({ success: false, message: 'Bu rol tanımlanamaz.' });
   }
+  if (!isPasswordHashServer(acc.password)) {
+    const accPolicy = validatePassword(String(acc.password).trim(), { username: acc.username });
+    if (!accPolicy.ok) return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: accPolicy.message });
+  }
   const id = acc.id || `ACC-${Date.now().toString().slice(-4)}`;
   const idx = dbState.accounts.findIndex((a) => a.id === id || a.username.toLowerCase() === acc.username.toLowerCase());
   const linkedEmp = acc.employeeId ? dbState.employees.find((e) => e.id === acc.employeeId) : undefined;
@@ -4118,11 +4128,9 @@ app.post('/api/auth/change-password', (req: Request, res: Response) => {
   if (!verifyPasswordServer(acc.password, current)) {
     return res.status(400).json({ success: false, reason: 'CURRENT_PASSWORD_WRONG', message: 'Mevcut şifre hatalı.' });
   }
-  if (next.length < 8 || !/[A-Za-zÇĞİÖŞÜçğıöşü]/.test(next) || !/\d/.test(next)) {
-    return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: 'Yeni şifre en az 8 karakter olmalı ve harf ile rakam içermelidir.' });
-  }
-  if (next === current || WEAK_DEFAULT_PASSWORDS.has(next) || next.toLowerCase() === String(acc.username).toLowerCase()) {
-    return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: 'Yeni şifre eskisiyle, kullanıcı adıyla veya varsayılan şifreyle aynı olamaz.' });
+  const policy = validatePassword(next, { username: acc.username, previous: current });
+  if (!policy.ok) {
+    return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: policy.message });
   }
   acc.password = hashPasswordServer(next);
   (acc as any).passwordChangedAt = new Date().toISOString();
@@ -4135,7 +4143,6 @@ app.post('/api/auth/change-password', (req: Request, res: Response) => {
 // Password reset: super admin / permission managers for any account; HR managers only for
 // staff-level accounts (personel, birim_amiri) so they can't take over other admin accounts.
 const HR_RESETTABLE_ROLES = new Set(['personel', 'birim_amiri']);
-const MIN_PASSWORD_LENGTH = 6;
 app.post('/api/accounts/:id/reset-password', (req: Request, res: Response) => {
   const actor = resolveActorServer(req);
   if (!actor.isAuthenticated) return res.status(401).json({ success: false, message: 'Oturum gerekli.' });
@@ -4155,8 +4162,9 @@ app.post('/api/accounts/:id/reset-password', (req: Request, res: Response) => {
     });
   }
   const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword.trim() : '';
-  if (newPassword.length < MIN_PASSWORD_LENGTH) {
-    return res.status(400).json({ success: false, message: `Şifre en az ${MIN_PASSWORD_LENGTH} karakter olmalıdır.` });
+  const resetPolicy = validatePassword(newPassword, { username: target.username });
+  if (!resetPolicy.ok) {
+    return res.status(400).json({ success: false, reason: 'WEAK_PASSWORD', message: resetPolicy.message });
   }
   target.password = hashPasswordServer(newPassword);
   (target as any).passwordChangedAt = new Date().toISOString();

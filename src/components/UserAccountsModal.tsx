@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { Key, User, Plus, Search, Check, Copy, X, Shield, ShieldAlert, CheckCircle2, AlertCircle, Trash2, Power, Eye, EyeOff, Smartphone, RotateCcw, Edit3, Lock } from 'lucide-react';
 import { UserAccount, UserRole, CurrentUser } from '../types/pdks';
 import { pdksStorage, slugifyNameToUsername, normalizeUsername } from '../services/storage';
+import { validatePassword, generateTempPassword } from '../utils/passwordPolicy';
+import { PasswordRuleList } from './PasswordRuleList';
 
 interface UserAccountsModalProps {
   isOpen: boolean;
@@ -27,7 +29,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
   // Form State for creating new account
   const [formEmployeeId, setFormEmployeeId] = useState<string>(initialSelectedEmpId || '');
   const [formUsername, setFormUsername] = useState<string>('');
-  const [formPassword, setFormPassword] = useState<string>('123456');
+  const [formPassword, setFormPassword] = useState<string>(() => generateTempPassword());
   const [formRole, setFormRole] = useState<UserRole>('personel');
   const [formCanCheckInOut, setFormCanCheckInOut] = useState<boolean>(true);
   const [formCanTakeBreak, setFormCanTakeBreak] = useState<boolean>(true);
@@ -98,8 +100,9 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
       return;
     }
     const cleanPass = formPassword.trim();
-    if (!cleanPass) {
-      setFeedback({ type: 'error', message: 'Şifre boş bırakılamaz.' });
+    const createPolicy = validatePassword(cleanPass, { username: cleanUser });
+    if (!createPolicy.ok) {
+      setFeedback({ type: 'error', message: createPolicy.message });
       return;
     }
 
@@ -120,7 +123,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
       setActiveSubTab('list');
       setFormEmployeeId('');
       setFormUsername('');
-      setFormPassword('123456');
+      setFormPassword(generateTempPassword());
     } else {
       setFeedback({ type: 'error', message: res.message });
     }
@@ -205,6 +208,11 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
     }
     const target = accounts.find((a) => a.id === accId);
     if (!target) return;
+    const resetPolicy = validatePassword(newPasswordValue.trim(), { username: target.username });
+    if (!resetPolicy.ok) {
+      setFeedback({ type: 'error', message: resetPolicy.message });
+      return;
+    }
     const res = await pdksStorage.resetUserPasswordOnServer(accId, newPasswordValue.trim());
     if (res.success) {
       setFeedback({ type: 'success', message: `${res.message} Yeni şifreyi personele güvenli bir yoldan iletin.` });
@@ -476,7 +484,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                                 value={newPasswordValue}
                                 onChange={(e) => setNewPasswordValue(e.target.value)}
                                 className="w-24 px-1.5 py-0.5 border border-indigo-400 rounded text-xs bg-white"
-                                placeholder="Yeni şifre"
+                                placeholder="En az 8, harf+rakam"
                                 autoFocus
                               />
                               <button
@@ -752,7 +760,7 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                                   value={newPasswordValue}
                                   onChange={(e) => setNewPasswordValue(e.target.value)}
                                   className="w-20 px-1.5 py-0.5 border border-indigo-400 rounded text-xs bg-white"
-                                  placeholder="Yeni şifre"
+                                  placeholder="En az 8, harf+rakam"
                                   autoFocus
                                 />
                                 <button
@@ -1059,15 +1067,18 @@ export const UserAccountsModal: React.FC<UserAccountsModalProps> = ({
                     />
                     <button
                       type="button"
-                      onClick={() => setFormPassword(Math.floor(100000 + Math.random() * 900000).toString())}
+                      onClick={() => setFormPassword(generateTempPassword())}
                       className="absolute right-2 top-2 text-[10px] bg-slate-200 hover:bg-slate-300 text-slate-700 px-1.5 py-0.5 rounded font-mono"
-                      title="Rastgele 6 Haneli Şifre Üret"
+                      title="Kurallara uygun geçici şifre üret"
                     >
                       Üret
                     </button>
                   </div>
+                  <div className="mt-1.5">
+                    <PasswordRuleList password={formPassword} username={formUsername} />
+                  </div>
                   <span className="text-[10px] text-slate-400 mt-1 block">
-                    Varsayılan: 123456 veya üretilen şifre
+                    Bu geçici şifredir; personel ilk girişte kendi şifresini belirlemek zorundadır.
                   </span>
                 </div>
               </div>
