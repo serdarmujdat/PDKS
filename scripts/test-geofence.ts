@@ -314,6 +314,18 @@ async function main() {
     assert.equal((await call('GET', '/api/attendance/location-audit', undefined, emp)).status, 403);
     ok(`Reddedilen ${rejected.length} deneme konum denetim günlüğüne yazıldı (yalnızca İK görebilir)`);
 
+    // ---------- 8b) KVKK onayı ----------
+    assert.equal((await call('GET', '/api/kvkk/status')).status, 401);
+    assert.equal((await call('GET', '/api/kvkk/status', undefined, emp)).json.acknowledged, false);
+    assert.equal((await call('POST', '/api/kvkk/ack', {}, emp)).status, 200);
+    assert.equal((await call('GET', '/api/kvkk/status', undefined, emp)).json.acknowledged, true);
+    assert.equal((await call('GET', '/api/kvkk/acks', undefined, emp)).status, 403);
+    const acks = (await call('GET', '/api/kvkk/acks', undefined, admin)).json.data;
+    assert.equal(acks.filter((x: any) => x.username === 'personel1').length, 1);
+    const empSnap2 = (await call('GET', '/api/db/sync', undefined, emp)).json;
+    assert.ok(!JSON.stringify(empSnap2).includes('kvkkAcks'));
+    ok('KVKK aydınlatma onayı sunucuda bir kez kaydediliyor; listeyi yalnızca yönetici görüyor');
+
     // ---------- 9) Selfie saklama süresi (90 gün) ----------
     const selfieFile = path.join(dataDir, 'selfies', path.basename(selfieUrl));
     assert.ok(fs.existsSync(selfieFile));

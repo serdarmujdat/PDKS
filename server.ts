@@ -1290,6 +1290,7 @@ function getSnapshotForActorServer(actor: ReturnType<typeof resolveActorServer>)
     }),
   };
   delete (snap as any).locationAuditLog;
+  delete (snap as any).kvkkAcks;
   if (!actor.isSuperAdmin && !actor.perms.isFullAdmin && !actor.perms.canManageDevices) {
     snap.kioskLockPassword = '';
   }
@@ -2621,6 +2622,44 @@ app.post('/api/scan', (req: Request, res: Response) => handleAttendanceScan(req,
 app.post('/api/attendance/mobile-punch', (req: Request, res: Response) => handleAttendanceScan(req, res, true));
 
 // Location audit log (rejected / accepted punches) — HR only
+// ---------- KVKK aydınlatma metni onayı ----------
+const KVKK_NOTICE_VERSION = 'v1';
+app.get('/api/kvkk/status', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated) return res.status(401).json({ success: false });
+  const key = actor.isSuperAdmin ? '__super_admin__' : actor.account?.id;
+  const ack = ((dbState as any).kvkkAcks || []).find((a: any) => a.accountId === key && a.version === KVKK_NOTICE_VERSION);
+  return res.json({ success: true, version: KVKK_NOTICE_VERSION, acknowledged: Boolean(ack), acknowledgedAt: ack?.at || null });
+});
+app.post('/api/kvkk/ack', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated) return res.status(401).json({ success: false });
+  const key = actor.isSuperAdmin ? '__super_admin__' : actor.account?.id;
+  const list: any[] = ((dbState as any).kvkkAcks = (dbState as any).kvkkAcks || []);
+  let ack = list.find((a) => a.accountId === key && a.version === KVKK_NOTICE_VERSION);
+  if (!ack) {
+    ack = {
+      accountId: key,
+      username: actor.account?.username || actor.actorName,
+      employeeId: actor.account?.employeeId || null,
+      version: KVKK_NOTICE_VERSION,
+      at: new Date().toISOString(),
+      ip: req.ip,
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 200),
+    };
+    list.push(ack);
+    saveDatabase(dbState);
+  }
+  return res.json({ success: true, acknowledgedAt: ack.at });
+});
+app.get('/api/kvkk/acks', (req: Request, res: Response) => {
+  const actor = resolveActorServer(req);
+  if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {
+    return res.status(403).json({ success: false, message: 'Yetkisiz.' });
+  }
+  return res.json({ success: true, version: KVKK_NOTICE_VERSION, data: (dbState as any).kvkkAcks || [] });
+});
+
 app.get('/api/attendance/location-audit', (req: Request, res: Response) => {
   const actor = resolveActorServer(req);
   if (!actor.isAuthenticated || !(actor.isSuperAdmin || actor.perms.isFullAdmin || actor.perms.canManageSettings)) {

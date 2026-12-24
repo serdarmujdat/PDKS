@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import jsQR from 'jsqr';
 import { SelfieCapture } from './SelfieCapture';
+import { KvkkNoticeGate } from './KvkkNoticeGate';
 import { optimizeAvatarImageFile } from '../utils/imageOptimizer';
 import {
   Smartphone,
@@ -985,6 +986,7 @@ export const EmployeeMobilePortal: React.FC<EmployeeMobilePortalProps> = ({ curr
 
   return (
     <div className="w-full max-w-md sm:max-w-xl mx-auto min-w-0 px-3 sm:px-4 py-3 sm:py-5 space-y-3.5">
+      <KvkkNoticeGate />
       {/* Hidden processing canvas */}
       <canvas ref={canvasRef} className="hidden" />
 
